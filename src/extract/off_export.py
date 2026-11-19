@@ -1,0 +1,129 @@
+"""Extract the Open Food Facts full export: download untouched, read in chunks, keep Lebanon + France, write Parquet."""
+import argparse
+import hashlib
+import json
+import logging
+import os
+import shutil
+from datetime import date, datetime, timezone
+
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import requests
+from dotenv import load_dotenv
+
+from src import config
+
+log = logging.getLogger("extract.off_export")
+
+
+def get_user_agent() -> str:
+    load_dotenv()
+    ua = os.getenv("OFF_USER_AGENT", "")
+    if not ua or "your.email" in ua:
+        raise SystemExit("Put your real email in OFF_USER_AGENT in the .env file.")
+    return ua
+
+
+def download_export(run_dir, ua):
+    """Save the .csv.gz untouched. Skip the download if the same file is already there."""
+    target = run_dir / "en.openfoodfacts.org.products.csv.gz"
+    headers = {"User-Agent": ua}
+    head = requests.head(config.EXPORT_URL, headers=headers, allow_redirects=True, timeout=60)
+    head.raise_for_status()
+    size = int(head.headers.get("Content-Length", 0))
+    if target.exists() and size and target.stat().st_size == size:
+        log.info("export already downloaded (%.2f GB), skipping", size / 1e9)
+        return target
+    log.info("downloading the export (%.2f GB)...", size / 1e9)
+    part = target.with_suffix(".part")
+    with requests.get(config.EXPORT_URL, headers=headers, stream=True, timeout=120) as r:
+        r.raise_for_status()
+        with open(part, "wb") as f:
+            shutil.copyfileobj(r.raw, f, 1 << 20)     # raw bytes: the .gz must stay untouched
+    part.replace(target)
+    return target
+
+
+def sha256_of(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def keep_rows(chunk: pd.DataFrame, france_categories=None) -> pd.DataFrame:
+    """Keep every Lebanese product, and French products only (optionally) in the chosen categories."""
+    tags = chunk["countries_tags"].fillna("")
+    lebanon = tags.str.contains(config.LEBANON_PATTERN, regex=True)
+    either = tags.str.contains(config.COUNTRY_PATTERN, regex=True)
+    mask = either
+    if france_categories:
+        cats = chunk["categories_tags"].fillna("")
+        in_cat = cats.str.contains("|".join(france_categories), regex=True)
+        mask = lebanon | (either & in_cat)
+    return chunk[mask]
+
+
+def extract(gz_path, out_path, chunk_rows=100_000, limit_chunks=None, france_categories=None):
+    """Read the gzip CSV in chunks; everything stays text (dtype=str) so barcodes keep their zeros."""
+    reader = pd.read_csv(
+        gz_path, sep="\t", compression="gzip", dtype=str,
+        usecols=lambda c: c in config.WANTED_COLUMNS,
+        chunksize=chunk_rows, on_bad_lines="skip",
+    )
+    writer, cols, rows_read, rows_kept = None, None, 0, 0
+    for i, chunk in enumerate(reader, start=1):
+        if limit_chunks and i > limit_chunks:
+            break
+        if cols is None:
+            cols = list(chunk.columns)
+            schema = pa.schema([(c, pa.string()) for c in cols])
+            writer = pq.ParquetWriter(out_path, schema)
+        rows_read += len(chunk)
+        kept = keep_rows(chunk, france_categories).reindex(columns=cols)
+        rows_kept += len(kept)
+        if len(kept):
+            writer.write_table(pa.Table.from_pandas(kept, schema=schema, preserve_index=False))
+        if i % 10 == 0:
+            log.info("chunk %d: read %d rows, kept %d", i, rows_read, rows_kept)
+    if writer:
+        writer.close()
+    return rows_read, rows_kept
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    p = argparse.ArgumentParser()
+    p.add_argument("--run-date", default=date.today().isoformat())
+    p.add_argument("--limit-chunks", type=int, default=None, help="for quick tests only")
+    args = p.parse_args()
+
+    ua = get_user_agent()
+    run_dir = config.RAW / "off" / args.run_date
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    gz = download_export(run_dir, ua)
+    out = run_dir / "products_lebanon_france.parquet"
+    rows_read, rows_kept = extract(gz, out, limit_chunks=args.limit_chunks)
+
+    manifest = {
+        "source": "Open Food Facts full export",
+        "url": config.EXPORT_URL,
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "raw_file": gz.name,
+        "raw_bytes": gz.stat().st_size,
+        "raw_sha256": sha256_of(gz),
+        "extract_file": out.name,
+        "rows_read": rows_read,
+        "rows_kept": rows_kept,
+        "limited_run": bool(args.limit_chunks),
+    }
+    (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    log.info("done: %s", manifest)
+
+
+if __name__ == "__main__":
+    main()
