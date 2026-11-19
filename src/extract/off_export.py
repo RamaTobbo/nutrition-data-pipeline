@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import urllib3
 import shutil
 from datetime import date, datetime, timezone
 
@@ -26,8 +27,8 @@ def get_user_agent() -> str:
     return ua
 
 
-def download_export(run_dir, ua):
-    """Save the .csv.gz untouched. Skip the download if the same file is already there."""
+def download_export(run_dir, ua, attempts=8):
+    """Save the .csv.gz untouched. Resumes a partial download and retries if the connection stalls."""
     target = run_dir / "en.openfoodfacts.org.products.csv.gz"
     headers = {"User-Agent": ua}
     head = requests.head(config.EXPORT_URL, headers=headers, allow_redirects=True, timeout=60)
@@ -36,12 +37,25 @@ def download_export(run_dir, ua):
     if target.exists() and size and target.stat().st_size == size:
         log.info("export already downloaded (%.2f GB), skipping", size / 1e9)
         return target
-    log.info("downloading the export (%.2f GB)...", size / 1e9)
     part = target.with_suffix(".part")
-    with requests.get(config.EXPORT_URL, headers=headers, stream=True, timeout=120) as r:
-        r.raise_for_status()
-        with open(part, "wb") as f:
-            shutil.copyfileobj(r.raw, f, 1 << 20)     # raw bytes: the .gz must stay untouched
+    for attempt in range(1, attempts + 1):
+        done = part.stat().st_size if part.exists() else 0
+        if size and done >= size:
+            break
+        req_headers = dict(headers)
+        if done:
+            req_headers["Range"] = f"bytes={done}-"
+        log.info("attempt %d: downloading from byte %d of %d", attempt, done, size)
+        try:
+            with requests.get(config.EXPORT_URL, headers=req_headers, stream=True, timeout=(30, 60)) as r:
+                r.raise_for_status()
+                mode = "ab" if (done and r.status_code == 206) else "wb"   # server ignored Range: start over
+                with open(part, mode) as f:
+                    shutil.copyfileobj(r.raw, f, 1 << 20)                  # raw bytes: the .gz stays untouched
+        except (requests.RequestException, urllib3.exceptions.HTTPError, OSError) as e:
+            log.warning("download interrupted (%s), will resume", type(e).__name__)
+    if size and part.stat().st_size != size:
+        raise RuntimeError(f"download incomplete: {part.stat().st_size} of {size} bytes")
     part.replace(target)
     return target
 
