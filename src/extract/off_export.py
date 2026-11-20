@@ -6,6 +6,8 @@ import logging
 import os
 import urllib3
 import shutil
+import gzip
+import zlib
 from datetime import date, datetime, timezone
 
 import pandas as pd
@@ -26,18 +28,45 @@ def get_user_agent() -> str:
         raise SystemExit("Put your real email in OFF_USER_AGENT in the .env file.")
     return ua
 
+def gzip_is_valid(path) -> bool:
+    """Decompress the whole file once: a damaged or spliced download fails here, not later."""
+    try:
+        with gzip.open(path, "rb") as f:
+            while f.read(1 << 24):
+                pass
+        return True
+    except (OSError, EOFError, zlib.error):
+        return False
+
 
 def download_export(run_dir, ua, attempts=8):
-    """Save the .csv.gz untouched. Resumes a partial download and retries if the connection stalls."""
-    target = run_dir / "en.openfoodfacts.org.products.csv.gz"
+    """Save the .csv.gz untouched. Resumes only the SAME version of the file, retries, and verifies it."""
+    name = "en.openfoodfacts.org.products.csv.gz"
+    target = run_dir / name
+    part = target.with_suffix(".part")
+    meta_file = run_dir / (name + ".part.json")
     headers = {"User-Agent": ua}
+
     head = requests.head(config.EXPORT_URL, headers=headers, allow_redirects=True, timeout=60)
     head.raise_for_status()
-    size = int(head.headers.get("Content-Length", 0))
+    remote = {"size": int(head.headers.get("Content-Length", 0)),
+              "etag": head.headers.get("ETag"),
+              "last_modified": head.headers.get("Last-Modified")}
+    size = remote["size"]
+    version = remote["etag"] or remote["last_modified"]
+
     if target.exists() and size and target.stat().st_size == size:
         log.info("export already downloaded (%.2f GB), skipping", size / 1e9)
         return target
-    part = target.with_suffix(".part")
+
+    # The export is rebuilt every day: only resume if it is still the same version.
+    if part.exists():
+        saved = json.loads(meta_file.read_text()) if meta_file.exists() else None
+        if saved != remote:
+            log.warning("the remote file changed (or its version is unknown): restarting from zero")
+            part.unlink()
+    meta_file.write_text(json.dumps(remote))
+
     for attempt in range(1, attempts + 1):
         done = part.stat().st_size if part.exists() else 0
         if size and done >= size:
@@ -45,18 +74,26 @@ def download_export(run_dir, ua, attempts=8):
         req_headers = dict(headers)
         if done:
             req_headers["Range"] = f"bytes={done}-"
+            if version:
+                req_headers["If-Range"] = version      # if the file changed, the server sends it all again (HTTP 200)
         log.info("attempt %d: downloading from byte %d of %d", attempt, done, size)
         try:
             with requests.get(config.EXPORT_URL, headers=req_headers, stream=True, timeout=(30, 60)) as r:
                 r.raise_for_status()
-                mode = "ab" if (done and r.status_code == 206) else "wb"   # server ignored Range: start over
+                mode = "ab" if (done and r.status_code == 206) else "wb"   # 200 = start over
                 with open(part, mode) as f:
-                    shutil.copyfileobj(r.raw, f, 1 << 20)                  # raw bytes: the .gz stays untouched
+                    shutil.copyfileobj(r.raw, f, 1 << 20)
         except (requests.RequestException, urllib3.exceptions.HTTPError, OSError) as e:
             log.warning("download interrupted (%s), will resume", type(e).__name__)
+
     if size and part.stat().st_size != size:
         raise RuntimeError(f"download incomplete: {part.stat().st_size} of {size} bytes")
     part.replace(target)
+    meta_file.unlink(missing_ok=True)
+    log.info("checking that the file is a valid gzip (takes a minute or two)...")
+    if not gzip_is_valid(target):
+        target.unlink()
+        raise RuntimeError("the downloaded file is damaged; it was deleted, run again")
     return target
 
 
@@ -87,6 +124,7 @@ def extract(gz_path, out_path, chunk_rows=100_000, limit_chunks=None, france_cat
         gz_path, sep="\t", compression="gzip", dtype=str,
         usecols=lambda c: c in config.WANTED_COLUMNS,
         chunksize=chunk_rows, on_bad_lines="skip",
+        encoding="utf-8", encoding_errors="replace",      # <-- new: bad bytes become U+FFFD, no crash
     )
     writer, cols, rows_read, rows_kept = None, None, 0, 0
     for i, chunk in enumerate(reader, start=1):
