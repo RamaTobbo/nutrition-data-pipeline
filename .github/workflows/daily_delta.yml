@@ -1,0 +1,53 @@
+name: daily-delta-extract
+
+on:
+  schedule:
+    - cron: "30 7 * * *"   # every day at 07:30 UTC (OFF publishes its delta around 06:35 UTC)
+  workflow_dispatch:        # lets us start it by hand from the Actions tab
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OFF_USER_AGENT: ${{ secrets.OFF_USER_AGENT }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # The runner is empty every day, so we keep the watermark and old delta files in a cache.
+      - name: Restore watermark and previous delta files
+        uses: actions/cache@v4
+        with:
+          path: |
+            data/state
+            data/raw/off_delta
+            data/extracted/off_delta
+          key: delta-state-${{ github.run_id }}
+          restore-keys: delta-state-
+
+      - name: Run the delta extractor
+        run: python -m src.extract.off_delta
+
+      - name: Show watermark in the run summary
+        if: always()
+        run: |
+          echo "### Delta extract" >> "$GITHUB_STEP_SUMMARY"
+          echo "watermark: $(cat data/state/off_delta_watermark.json || echo none)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: delta-output
+          path: |
+            data/extracted/off_delta
+            data/raw/off_delta/manifests
+          retention-days: 14
