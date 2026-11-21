@@ -1,0 +1,8 @@
+pandas
+pyarrow
+requests
+python-dotenv
+duckdb
+dash
+plotly
+pytest

@@ -1,0 +1,10 @@
+.env
+data/
+__pycache__/
+.venv/
+*.pyc
+.pytest_cache/
+
+scratch_*.py
+
+logs/
