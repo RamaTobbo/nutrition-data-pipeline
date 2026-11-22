@@ -6,11 +6,15 @@ What it does, in order:
     the same key as in clean_off.py.
  3. Convert nutrients to numbers and sodium in mg to salt in g
     (salt_100g = sodium_mg_100g / 1000 x 2.5), so values compare with Open Food Facts.
- 4. A food found by several searches appears several times: keep one row per fdc_id,
-    with ONE study category, chosen by the same priority order as clean_off.py.
- 5. Flag impossible values in `quality_issues` with the same rules as clean_off.py
+ 4. A food found by several searches appears several times: keep one row per fdc_id.
+    `search_category` is the category of the search that found it (priority order of clean_off.py).
+ 5. `study_category` comes from USDA's own food category, through the documented table
+    mapping/category_to_usda.csv. Keyword searches bring in wrong foods ("cheese" finds cheese
+    popcorn, "milk" finds milk chocolate), so the search word is NOT used for the comparison.
+    Foods whose USDA category is not in the table get "other" and are not compared.
+ 6. Flag impossible values in `quality_issues` with the same rules as clean_off.py
     (rows are kept; src/quality quarantines them).
- 6. Stop if an fdc_id is still duplicated, or if fewer than 90% of the foods reach staging.
+ 7. Stop if an fdc_id is still duplicated, or if fewer than 90% of the foods reach staging.
 
 Missing nutrients stay missing: nothing is filled in.
 """
@@ -29,6 +33,7 @@ log = logging.getLogger("clean_usda")
 
 STAGING = config.ROOT / "data" / "staging"
 USDA_DIR = config.ROOT / "data" / "extracted" / "usda"
+MAPPING_FILE = config.ROOT / "mapping" / "category_to_usda.csv"
 
 TEXT_COLUMNS = ["fdc_id", "description", "brand_owner", "brand_name", "gtin_upc", "data_type",
                 "usda_category", "category", "query"]
@@ -48,13 +53,21 @@ def load() -> pd.DataFrame:
     return df
 
 
+def load_mapping() -> pd.DataFrame:
+    if not MAPPING_FILE.exists():
+        raise SystemExit(f"Mapping table not found: {MAPPING_FILE}")
+    return pd.read_csv(MAPPING_FILE, dtype=str)
+
+
 def to_missing(s: pd.Series) -> pd.Series:
     s = s.astype("string").str.strip()
     return s.mask(s.str.lower().isin(PLACEHOLDERS))
 
 
-def clean(raw: pd.DataFrame) -> pd.DataFrame:
+def clean(raw: pd.DataFrame, mapping: pd.DataFrame | None = None) -> pd.DataFrame:
     """All cleaning steps on a raw USDA DataFrame (also used by the tests)."""
+    if mapping is None:
+        mapping = load_mapping()
     df = raw.copy()
     for col in TEXT_COLUMNS:
         df[col] = to_missing(df[col])
@@ -82,12 +95,14 @@ def clean(raw: pd.DataFrame) -> pd.DataFrame:
     df = (df.sort_values(["_rank", "modified_date"], ascending=[True, False], na_position="last")
             .drop_duplicates("fdc_id", keep="first")
             .drop(columns="_rank"))
-    df["study_category"] = df["category"].where(df["category"].isin(STUDY_CATEGORIES), "other")
+    df["search_category"] = df["category"].where(df["category"].isin(STUDY_CATEGORIES), "other")
+    usda_to_study = dict(zip(mapping["usda_category"].str.strip(), mapping["study_category"].str.strip()))
+    df["study_category"] = df["usda_category"].map(usda_to_study).fillna("other").astype("string")
 
     df = flag_issues(df)
     df["source"] = "usda"
     df["country"] = "usa"
-    df = df.sort_values(["study_category", "fdc_id"]).reset_index(drop=True)
+    df = df.drop(columns="category").sort_values(["study_category", "fdc_id"]).reset_index(drop=True)
     check(raw, df)
     return df
 
@@ -102,8 +117,9 @@ def check(raw: pd.DataFrame, df: pd.DataFrame) -> None:
     if raw_ids and kept / raw_ids < MIN_KEPT_SHARE:
         raise SystemExit(f"STOP: only {kept}/{raw_ids} USDA foods ({kept / raw_ids:.1%}) reached staging, "
                          f"below {MIN_KEPT_SHARE:.0%}.")
-    log.warning("usda: %d foods with no sugar value, %d with no sodium value, %d without a barcode, "
-                "%d flagged for quarantine", df["sugars_100g"].isna().sum(), df["sodium_mg_100g"].isna().sum(),
+    log.warning("usda: %d foods not in the mapping table (study_category 'other'), "
+                "%d foods with no sugar value, %d with no sodium value, %d without a barcode, "
+                "%d flagged for quarantine", (df["study_category"] == "other").sum(), df["sugars_100g"].isna().sum(), df["sodium_mg_100g"].isna().sum(),
                 df["gtin_upc"].isna().sum(), df["has_issue"].sum())
 
 
@@ -117,6 +133,8 @@ def make_report(raw: pd.DataFrame, df: pd.DataFrame) -> dict:
         "missing_pct": {c: round(float(df[c].isna().mean() * 100), 1)
                         for c in ["gtin_upc", "sugars_100g", "salt_100g", "fat_100g"]},
         "study_category": {k: int(v) for k, v in df["study_category"].value_counts().items()},
+        "search_vs_study_category": {f"{a} -> {b}": int(n) for (a, b), n in
+                                     df.groupby(["search_category", "study_category"]).size().items()},
         "data_type": {k: int(v) for k, v in df["data_type"].value_counts(dropna=False).items()
                       if pd.notna(k)},
     }
