@@ -23,8 +23,8 @@ print("starting with 0:", int(lb["code"].str.startswith("0").sum()), "| duplicat
 print("\n--- Lebanon: names ---")
 names = lb["product_name"].fillna("")
 print("empty:", int((names.str.strip() == "").sum()),
-      "| with Arabic letters:", int(names.str.contains(r"[\u0600-\u06FF]").sum()),
-      "| with accents/other Latin:", int(names.str.contains(r"[\u00C0-\u024F]").sum()))
+      "| with Arabic letters:", int(names.str.contains("[\u0600-\u06FF]").sum()),
+      "| with accents/other Latin:", int(names.str.contains("[\u00C0-\u024F]").sum()))
 print("most common names:", names.value_counts().head(8).to_dict())
 
 print("\n--- Lebanon: nutri-score values ---")
