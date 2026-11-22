@@ -44,7 +44,7 @@ USDA_API_KEY=your_key_here
 python run_pipeline.py
 ```
 
-The pipeline runs in two parts: first **extract** (off_export, off_delta, off_api, usda), then **clean** (clean_off, clean_usda). The clean steps write `data/staging/*.parquet`.
+The pipeline runs in three parts: first **extract** (off_export, off_delta, off_api, usda), then **clean** (clean_off, clean_usda), then **load** (load_warehouse). The clean steps write `data/staging/*.parquet`, and the load step writes `data/warehouse/nutrition.duckdb`.
 
 What happens with the 1.5 GB bulk export:
 
@@ -55,7 +55,7 @@ What happens with the 1.5 GB bulk export:
 
 Other options:
 
-- Use `--skip` to skip steps. Step names: `off_export`, `off_delta`, `off_api`, `usda`, `clean_off`, `clean_usda`. Example: `python run_pipeline.py --skip off_api usda`.
+- Use `--skip` to skip steps. Step names: `off_export`, `off_delta`, `off_api`, `usda`, `clean_off`, `clean_usda`, `load_warehouse`. Example: `python run_pipeline.py --skip off_api usda`.
 - Each step runs as its own process. If one extractor fails, the other extractors still run, but the clean steps do not run. The pipeline then exits with an error at the end.
 - A log file is written to `logs/`.
 
@@ -119,7 +119,30 @@ TODO
 
 ## Warehouse
 
-TODO
+The clean data is loaded into a **DuckDB** database: `data/warehouse/nutrition.duckdb` (not in git, like the rest of `data/`).
+
+It is a **star schema**: one big table of measurements (the fact table) in the middle, and small tables around it that describe each measurement (the dimensions).
+
+- `fact_product_nutrition`: the nutrients per 100 g, the NOVA group and the source of each product.
+  **Grain:** one row per product x country x load date.
+- `dim_product`: product name, brands and quantity. It keeps **history** (slowly changing dimension type 2): when one of these changes, the old version is closed (`valid_to`, `is_current = false`) and a new version is added.
+- `dim_country` (France, Lebanon), `dim_category` (the 6 study categories + `other`), `dim_nutriscore` (a to e, and `unknown`), `dim_date`.
+- `ref_usda_food`: the clean USDA foods, used as a US reference. It is replaced on every run.
+- `load_log`: one row per run, with the row counts.
+- Views on the latest load date: `v_category_comparison` (average sugar and salt per country and category, and whether both countries have at least 30 values) and `v_nutriscore_distribution` (number of products per Nutri-Score grade).
+
+Only rows without a quality issue (`has_issue = False`) go into the star. The others are counted in `load_log`.
+
+Loading the same date twice gives the same result: the rows of that date are deleted and inserted again, in one transaction.
+
+Run it alone (after the clean steps):
+
+```bash
+python -m src.load.build_warehouse                         # load date = today
+python -m src.load.build_warehouse --load-date 2026-11-22
+```
+
+`python run_pipeline.py` runs it automatically as the last step (`load_warehouse`). It is skipped if an extract or clean step failed. Tests: `tests/test_warehouse.py`.
 
 ## Dashboard
 
