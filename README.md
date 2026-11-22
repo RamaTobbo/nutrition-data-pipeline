@@ -44,19 +44,30 @@ USDA_API_KEY=your_key_here
 python run_pipeline.py
 ```
 
-- On a fresh clone it first downloads the 1.5 GB bulk export (this can take 30 minutes or more). Then it runs the delta files, the API and USDA.
-- If the export is already on disk, it is skipped. Use `--with-export` to download it again.
-- Use `--skip` to skip steps, for example `python run_pipeline.py --skip off_api usda`.
-- Each step runs as its own process. If one source fails, the others still run, and the pipeline exits with an error at the end.
+The pipeline runs in two parts: first **extract** (off_export, off_delta, off_api, usda), then **clean** (clean_off, clean_usda). The clean steps write `data/staging/*.parquet`.
+
+What happens with the 1.5 GB bulk export:
+
+- **Nothing on disk** (fresh clone): it downloads the export first (this can take 30 minutes or more).
+- **Export already downloaded, but filtered with old settings** (or no manifest): it re-filters the `.csv.gz` already on disk, without downloading again.
+- **Export already downloaded and filtered with the current France categories**: it skips the export step.
+- Use `--with-export` to force a new download.
+
+Other options:
+
+- Use `--skip` to skip steps. Step names: `off_export`, `off_delta`, `off_api`, `usda`, `clean_off`, `clean_usda`. Example: `python run_pipeline.py --skip off_api usda`.
+- Each step runs as its own process. If one extractor fails, the other extractors still run, but the clean steps do not run. The pipeline then exits with an error at the end.
 - A log file is written to `logs/`.
 
-You can also run each extractor alone:
+You can also run each step alone:
 
 ```bash
 python -m src.extract.off_export
 python -m src.extract.off_delta
 python -m src.extract.off_api
 python -m src.extract.usda
+python -m src.transform.clean_off
+python -m src.transform.clean_usda
 ```
 
 ### What gets written
