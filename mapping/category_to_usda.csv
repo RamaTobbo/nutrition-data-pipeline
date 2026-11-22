@@ -1,0 +1,20 @@
+study_category,off_category_tag,usda_category,note
+snacks,en:snacks,"Chips, Pretzels & Snacks",salty snacks
+snacks,en:snacks,"Popcorn, Peanuts, Seeds & Related Snacks",salty snacks; many were found by the 'cheese' search
+snacks,en:snacks,Crackers & Biscotti,OFF puts crackers under snacks
+snacks,en:snacks,Cookies & Biscuits,sweet snacks
+snacks,en:snacks,"Snack, Energy & Granola Bars",sweet snacks
+dairies,en:dairies,Cheese,
+dairies,en:dairies,Milk,
+dairies,en:dairies,Yogurt,
+cereals-and-potatoes,en:cereals-and-potatoes,Cereal,breakfast cereals
+cereals-and-potatoes,en:cereals-and-potatoes,Processed Cereal Products,
+cereals-and-potatoes,en:cereals-and-potatoes,Pasta by Shape & Type,dry pasta
+cereals-and-potatoes,en:cereals-and-potatoes,Rice,
+beverages,en:beverages,Soda,
+beverages,en:beverages,"Fruit & Vegetable Juice, Nectars & Fruit Drinks",
+beverages,en:beverages,Water,flavoured and plain water
+condiments,en:condiments,"Ketchup, Mustard, BBQ & Cheese Sauce",
+condiments,en:condiments,Salad Dressing & Mayonnaise,
+spreads,en:spreads,"Jam, Jelly & Fruit Spreads",sweet spreads
+spreads,en:spreads,Nut & Seed Butters,"peanut butter, chocolate-hazelnut spreads"
