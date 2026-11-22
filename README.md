@@ -146,4 +146,16 @@ python -m src.load.build_warehouse --load-date 2026-11-22
 
 ## Dashboard
 
-TODO
+A one-page Dash dashboard that answers the question: how do packaged foods sold in Lebanon compare with France?
+
+1. **Sugar and salt per category:** average sugar or salt (g per 100 g), Lebanon vs France. Use the dropdown to switch between sugar and salt. Only categories with at least 30 products with a value in each country are shown; a note lists the others.
+2. **Nutri-Score grades:** the share of each grade (A to E, and "no Nutri-Score") in one category. Use the dropdown to pick the category.
+3. **Is there enough data?** The number of products with a sugar value per category and country, with a line at 30 (the minimum to compare).
+
+It only reads the warehouse (`data/warehouse/nutrition.duckdb`, read-only). Build the warehouse first with `python run_pipeline.py`.
+
+```bash
+python -m dashboard.app
+```
+
+Then open http://127.0.0.1:8050
