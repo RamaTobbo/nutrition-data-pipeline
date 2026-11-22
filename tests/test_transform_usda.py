@@ -1,7 +1,17 @@
+
 import pandas as pd
 import pytest
 
-from src.transform.clean_usda import clean
+from src.transform import clean_usda
+
+MAPPING = pd.DataFrame({"study_category": ["dairies", "dairies", "snacks"],
+                        "off_category_tag": ["en:dairies", "en:dairies", "en:snacks"],
+                        "usda_category": ["Milk", "Cheese", "Chips, Pretzels & Snacks"],
+                        "note": ["", "", ""]})
+
+
+def clean(raw_df):
+    return clean_usda.clean(raw_df, MAPPING)
 
 COLUMNS = ["fdc_id", "description", "brand_owner", "brand_name", "gtin_upc", "data_type",
            "usda_category", "published_date", "modified_date", "category", "query",
@@ -42,8 +52,20 @@ def test_food_found_by_two_searches_kept_once_with_priority_category():
         {"fdc_id": "7", "gtin_upc": "032792120048", "category": "beverages", "query": "milk drink"},
     ]))
     assert len(df) == 1
-    assert df.loc[0, "study_category"] == "dairies"      # dairies comes before beverages
+    assert df.loc[0, "search_category"] == "dairies"     # dairies comes before beverages
     assert df.loc[0, "n_study_categories"] == 2
+
+
+def test_study_category_comes_from_usda_category_not_the_search_word():
+    df = clean(raw([
+        {"fdc_id": "1", "gtin_upc": "032792120048", "category": "dairies", "usda_category": "Milk"},
+        {"fdc_id": "2", "gtin_upc": "032792120055", "category": "dairies",
+         "usda_category": "Chips, Pretzels & Snacks"},     # cheese-flavoured chips found by "cheese"
+        {"fdc_id": "3", "gtin_upc": "032792120062", "category": "dairies", "usda_category": "Chocolate"},
+    ])).set_index("fdc_id")
+    assert df.loc["1", "study_category"] == "dairies"
+    assert df.loc["2", "study_category"] == "snacks"
+    assert df.loc["3", "study_category"] == "other"      # not in the mapping table: not compared
 
 
 def test_impossible_values_flagged_not_deleted():
@@ -67,7 +89,7 @@ def test_rows_without_fdc_id_are_dropped_and_checked():
 
 
 def test_check_stops_on_duplicate_fdc_id():
-    from src.transform.clean_usda import check
+    check = clean_usda.check
     good = clean(raw([{"fdc_id": "1", "gtin_upc": "032792120048"}]))
     doubled = pd.concat([good, good], ignore_index=True)
     with pytest.raises(SystemExit):
