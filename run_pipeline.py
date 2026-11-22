@@ -29,7 +29,11 @@ CLEAN_STEPS = [
     ("clean_off", "src.transform.clean_off"),   # -> data/staging/products_clean.parquet
     ("clean_usda", "src.transform.clean_usda"), # -> data/staging/usda_clean.parquet
 ]
-STEPS = EXTRACT_STEPS + CLEAN_STEPS
+# Loading runs only if no earlier step (extract or clean) failed.
+LOAD_STEPS = [
+    ("load_warehouse", "src.load.build_warehouse"),  # -> data/warehouse/nutrition.duckdb
+]
+STEPS = EXTRACT_STEPS + CLEAN_STEPS + LOAD_STEPS
 
 
 def export_plan(root):
@@ -80,7 +84,7 @@ def run_step(name, module, extra_args=()):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Run the nutrition data pipeline (extract, then clean).")
+    ap = argparse.ArgumentParser(description="Run the nutrition data pipeline (extract, clean, then load).")
     ap.add_argument("--with-export", action="store_true",
                     help="download the 1.5 GB bulk export again (it runs automatically on a fresh clone)")
     ap.add_argument("--skip", nargs="*", default=[], choices=[s[0] for s in STEPS],
@@ -128,9 +132,23 @@ def main():
         code, secs = run_step(name, module, step_args.get(name, ()))
         results.append((name, "OK" if code == 0 else "FAILED", secs))
 
+    earlier_failed = any(s == "FAILED" for _, s, _ in results)
+    if earlier_failed and not extract_failed:
+        log.error("a clean step failed: the warehouse will not be loaded")
+    for name, module in LOAD_STEPS:
+        if earlier_failed:
+            reason = "extract" if extract_failed else "clean"
+            results.append((name, f"SKIPPED ({reason} failed)", 0))
+            continue
+        if name in skip:
+            results.append((name, "SKIPPED", 0))
+            continue
+        code, secs = run_step(name, module, step_args.get(name, ()))
+        results.append((name, "OK" if code == 0 else "FAILED", secs))
+
     log.info("---------------- SUMMARY ----------------")
     for name, status, secs in results:
-        log.info("%-12s %-25s %5.0fs", name, status, secs)
+        log.info("%-15s %-25s %5.0fs", name, status, secs)
     failed = [n for n, s, _ in results if s == "FAILED"]
     if failed:
         log.error("pipeline finished with failures: %s", ", ".join(failed))
