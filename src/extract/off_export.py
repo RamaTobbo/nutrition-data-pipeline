@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import urllib3
 import shutil
 import gzip
@@ -113,7 +114,9 @@ def keep_rows(chunk: pd.DataFrame, france_categories=None) -> pd.DataFrame:
     mask = either
     if france_categories:
         cats = chunk["categories_tags"].fillna("")
-        in_cat = cats.str.contains("|".join(france_categories), regex=True)
+        # Whole tags only: "en:beverages" must not match "en:beverages-and-beverages-preparations".
+        pattern = r"(?:^|,)(?:" + "|".join(re.escape(t) for t in france_categories) + r")(?:,|$)"
+        in_cat = cats.str.contains(pattern, regex=True)
         mask = lebanon | (either & in_cat)
     return chunk[mask]
 
@@ -151,15 +154,27 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--run-date", default=date.today().isoformat())
     p.add_argument("--limit-chunks", type=int, default=None, help="for quick tests only")
+    p.add_argument("--no-download", action="store_true",
+                   help="do not download; use the existing .csv.gz in data/raw/off/<run-date>/")
     args = p.parse_args()
 
     ua = get_user_agent()
     run_dir = config.RAW / "off" / args.run_date
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    gz = download_export(run_dir, ua)
+    if args.no_download:
+        gz = run_dir / "en.openfoodfacts.org.products.csv.gz"
+        if not gz.exists():
+            raise SystemExit(f"--no-download: {gz} does not exist. Run without --no-download "
+                             "or use --run-date of a folder that has the export.")
+        log.info("--no-download: checking that %s is a valid gzip (takes a minute or two)...", gz.name)
+        if not gzip_is_valid(gz):
+            raise SystemExit(f"--no-download: {gz} is not a valid gzip file (damaged or incomplete).")
+    else:
+        gz = download_export(run_dir, ua)
     out = run_dir / "products_lebanon_france.parquet"
-    rows_read, rows_kept = extract(gz, out, limit_chunks=args.limit_chunks)
+    rows_read, rows_kept = extract(gz, out, limit_chunks=args.limit_chunks,
+                                   france_categories=config.FRANCE_CATEGORIES)
 
     manifest = {
         "source": "Open Food Facts full export",
@@ -172,6 +187,7 @@ def main():
         "rows_read": rows_read,
         "rows_kept": rows_kept,
         "limited_run": bool(args.limit_chunks),
+        "france_categories": config.FRANCE_CATEGORIES,
     }
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     log.info("done: %s", manifest)
