@@ -17,3 +17,9 @@ WANTED_COLUMNS = [
 # Matches "en:lebanon" or "en:france" inside the comma-separated tag list.
 COUNTRY_PATTERN = r"(?:^|,)en:(?:lebanon|france)(?:,|$)"
 LEBANON_PATTERN = r"(?:^|,)en:lebanon(?:,|$)"
+
+# French products are kept only in these 6 compared categories (Lebanese products are all kept).
+FRANCE_CATEGORIES = [
+    "en:snacks", "en:dairies", "en:cereals-and-potatoes",
+    "en:beverages", "en:condiments", "en:spreads",
+]

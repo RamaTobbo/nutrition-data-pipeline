@@ -95,6 +95,38 @@ def test_keep_rows_keeps_only_lebanon_and_france():
     assert keep_rows(chunk)["code"].tolist() == ["1", "2", "4"]
 
 
+def _keep_with_france_categories(countries, categories):
+    from src.config import FRANCE_CATEGORIES
+    chunk = pd.DataFrame({"code": ["1"], "countries_tags": [countries], "categories_tags": [categories]})
+    return len(keep_rows(chunk, FRANCE_CATEGORIES)) == 1
+
+
+def test_keep_rows_france_in_listed_category_is_kept():
+    assert _keep_with_france_categories("en:france", "en:plant-based-foods,en:snacks,en:sweet-snacks")
+
+
+def test_keep_rows_france_in_other_category_is_dropped():
+    assert not _keep_with_france_categories("en:france", "en:meats,en:sausages")
+
+
+def test_keep_rows_lebanon_without_category_is_kept():
+    assert _keep_with_france_categories("en:lebanon", None)
+
+
+def test_keep_rows_both_countries_counts_as_lebanese():
+    assert _keep_with_france_categories("en:france,en:lebanon", "en:meats")
+
+
+def test_keep_rows_category_must_match_whole_tag():
+    chunk = pd.DataFrame({"code": ["1"], "countries_tags": ["en:france"],
+                          "categories_tags": ["en:beverages-and-beverages-preparations"]})
+    assert len(keep_rows(chunk, ["en:beverages"])) == 0
+
+
+def test_keep_rows_whole_tag_among_others_is_kept():
+    assert _keep_with_france_categories("en:france", "en:snacks,en:salty-snacks")
+
+
 # ---------- USDA ----------
 def test_usda_flatten_maps_nutrient_numbers():
     food = {"fdcId": 1, "description": "X", "foodNutrients": [
