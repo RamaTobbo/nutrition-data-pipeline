@@ -256,7 +256,9 @@ def check_usda(df, mapping_categories=STUDY_CATEGORIES):
         nutrient_range(df),
         not_greater_than(df, "sugars_100g", "carbohydrates_100g", "sugars_le_carbohydrates"),
         not_greater_than(df, "saturated-fat_100g", "fat_100g", "saturated_fat_le_fat"),
-        allowed_values(df, "study_category", set(mapping_categories),
+        # "other" = a USDA food group that the mapping table leaves out on purpose
+        # (for example popcorn found by the "cheese" search); kept, ignored in the analysis
+        allowed_values(df, "study_category", set(mapping_categories) | {NO_CATEGORY},
                        "relationships_category", STOP),
     ]
     return _finish("usda", df, results)
