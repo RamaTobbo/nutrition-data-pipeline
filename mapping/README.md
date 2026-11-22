@@ -18,12 +18,19 @@ and crackers, "milk" finds milk chocolate. So a food's study category comes from
 food category** (`usda_category`), using this table. The search word is kept as `search_category`
 for transparency only.
 
-USDA categories that are not in the table (for example *Chocolate*, *Candy*, *Canned Fruit*,
-*Baking Additives & Extracts*) get `study_category = "other"` and are not compared.
+USDA categories that are not in the table (for example *Canned Fruit*, *Pizza*, *Frozen Dinners & Entrees*,
+*Prepared Pasta & Pizza Sauces*, *Baking Additives & Extracts*) get `study_category = "other"` and are not compared.
+
+On our data (3,399 USDA foods), the share of each keyword search that really belongs to its category was:
+condiments 92%, snacks 82%, cereals-and-potatoes 68%, beverages 64%, spreads 59%, dairies 19%
+("cheese" and "milk" mostly found snacks, chocolate, candy and pizza).
 
 ## Choices
 
-- **Snacks** includes sweet and salty snacks, crackers and cookies, as in Open Food Facts (`en:snacks`).
+- **Snacks** includes sweet and salty snacks, crackers, cookies, cakes, chocolate and candy, because
+  Open Food Facts files all of them under `en:snacks` (sweet ones under `en:sweet-snacks`).
+  Lebanese snacks in our data include chocolate products, so USDA snacks must include them too.
+- **Ice cream** is left out: in Open Food Facts it is a frozen dessert, not one of our 6 categories.
 - **Cheese sauce** stays in condiments (USDA groups it with ketchup and mustard).
 - **Butter & Spread** is left out of spreads: in Open Food Facts, butter belongs to fats/dairies.
 - **Pickles, olives and peppers** are left out of condiments: they were not part of the searches.

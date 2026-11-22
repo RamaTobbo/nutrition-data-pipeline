@@ -4,6 +4,11 @@ snacks,en:snacks,"Popcorn, Peanuts, Seeds & Related Snacks",salty snacks; many w
 snacks,en:snacks,Crackers & Biscotti,OFF puts crackers under snacks
 snacks,en:snacks,Cookies & Biscuits,sweet snacks
 snacks,en:snacks,"Snack, Energy & Granola Bars",sweet snacks
+snacks,en:snacks,Chocolate,sweet snacks: OFF files chocolate under en:sweet-snacks
+snacks,en:snacks,Candy,sweet snacks: OFF files confectionery under en:sweet-snacks
+snacks,en:snacks,"Cakes, Cupcakes, Snack Cakes",sweet snacks: OFF files cakes under en:sweet-snacks
+snacks,en:snacks,Other Snacks,
+snacks,en:snacks,Wholesome Snacks,
 dairies,en:dairies,Cheese,
 dairies,en:dairies,Milk,
 dairies,en:dairies,Yogurt,
@@ -14,6 +19,7 @@ cereals-and-potatoes,en:cereals-and-potatoes,Rice,
 beverages,en:beverages,Soda,
 beverages,en:beverages,"Fruit & Vegetable Juice, Nectars & Fruit Drinks",
 beverages,en:beverages,Water,flavoured and plain water
+beverages,en:beverages,Other Drinks,
 condiments,en:condiments,"Ketchup, Mustard, BBQ & Cheese Sauce",
 condiments,en:condiments,Salad Dressing & Mayonnaise,
 spreads,en:spreads,"Jam, Jelly & Fruit Spreads",sweet spreads
