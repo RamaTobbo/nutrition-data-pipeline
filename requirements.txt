@@ -6,3 +6,4 @@ duckdb
 dash
 plotly
 pytest
+pandas==2.2.3
