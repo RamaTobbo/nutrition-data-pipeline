@@ -157,14 +157,26 @@ def allowed_values(df, column, allowed, name, severity, allow_missing=True):
     return _row_result(name, severity, desc, failed, detail)
 
 
-def cleaning_flags(df, column="has_issue"):
+def cleaning_flags(df, column="has_issue", ignore=frozenset()):
     """QUARANTINE: every row the cleaning step flagged (has_issue = True) is set aside;
     the cleaning reasons stay in the quality_issues column. A file without the column
-    passes (nothing was flagged)."""
+    passes (nothing was flagged).
+
+    `ignore` lists cleaning reasons that do not matter for this table: a row whose only
+    reasons are in it is kept (for USDA: "invalid barcode", since USDA is never joined
+    by barcode)."""
     desc = f"rows flagged by the cleaning step ({column} = True)"
+    if ignore:
+        desc += f", except only {sorted(ignore)}"
     if column not in df.columns:
         return CheckResult("cleaning_flags", QUARANTINE, desc, 0, None, f"no {column} column")
     flagged = df[column].astype("boolean").fillna(False).astype(bool)
+    if ignore and "quality_issues" in df.columns:
+        def matters(text):
+            reasons = [r.strip() for r in str(text).split(";") if r.strip()]
+            return not reasons or any(r not in ignore for r in reasons)
+        issues = df["quality_issues"].astype("string").fillna("")
+        flagged &= issues.map(matters).astype(bool)
     return _row_result("cleaning_flags", QUARANTINE, desc, flagged)
 
 
@@ -265,7 +277,8 @@ def check_usda(df, mapping_categories=STUDY_CATEGORIES):
     """All data tests for usda_clean.parquet (the US reference)."""
     results = [
         unique_key(df, ["fdc_id"], "fdc_id_unique"),
-        cleaning_flags(df),
+        # USDA is a nutrition reference, never joined by barcode: a bad barcode alone is fine
+        cleaning_flags(df, ignore={"invalid barcode"}),
         name_present(df, "description", "description_present"),
         nutrient_range(df),
         not_greater_than(df, "sugars_100g", "carbohydrates_100g", "sugars_le_carbohydrates"),
