@@ -44,7 +44,13 @@ USDA_API_KEY=your_key_here
 python run_pipeline.py
 ```
 
-The pipeline runs in three parts: first **extract** (off_export, off_delta, off_api, usda), then **clean** (clean_off, clean_usda), then **load** (load_warehouse). The clean steps write `data/staging/*.parquet`, and the load step writes `data/warehouse/nutrition.duckdb`.
+The pipeline runs in this order:
+
+1. **extract**: off_export, off_delta, off_api, usda
+2. **clean**: clean_off, clean_usda (write `data/staging/*_clean.parquet`)
+3. **quality**: data tests on staging (writes `data/staging/*_passed.parquet` and the quarantine tables)
+4. **load**: load_warehouse (writes `data/warehouse/nutrition.duckdb` from the passed rows)
+5. **quality on the warehouse**: quality_warehouse (checks the star schema)
 
 What happens with the 1.5 GB bulk export:
 
@@ -55,8 +61,8 @@ What happens with the 1.5 GB bulk export:
 
 Other options:
 
-- Use `--skip` to skip steps. Step names: `off_export`, `off_delta`, `off_api`, `usda`, `clean_off`, `clean_usda`, `load_warehouse`. Example: `python run_pipeline.py --skip off_api usda`.
-- Each step runs as its own process. If one extractor fails, the other extractors still run, but the clean steps do not run. The pipeline then exits with an error at the end.
+- Use `--skip` to skip steps. Step names: `off_export`, `off_delta`, `off_api`, `usda`, `clean_off`, `clean_usda`, `quality`, `load_warehouse`, `quality_warehouse`. Example: `python run_pipeline.py --skip off_api usda`.
+- Each step runs as its own process. If one extractor fails, the other extractors still run, but all later steps are skipped. If a step fails in clean, quality or load, all later steps are skipped too. The pipeline then exits with an error at the end.
 - A log file is written to `logs/`.
 
 You can also run each step alone:
@@ -68,6 +74,9 @@ python -m src.extract.off_api
 python -m src.extract.usda
 python -m src.transform.clean_off
 python -m src.transform.clean_usda
+python -m src.quality.run_quality
+python -m src.load.build_warehouse
+python -m src.quality.run_quality --warehouse
 ```
 
 ### What gets written
@@ -135,14 +144,14 @@ Only rows without a quality issue (`has_issue = False`) go into the star. The ot
 
 Loading the same date twice gives the same result: the rows of that date are deleted and inserted again, in one transaction.
 
-Run it alone (after the clean steps):
+Run it alone (after the quality step, which writes the `*_passed.parquet` files it reads):
 
 ```bash
 python -m src.load.build_warehouse                         # load date = today
 python -m src.load.build_warehouse --load-date 2026-11-22
 ```
 
-`python run_pipeline.py` runs it automatically as the last step (`load_warehouse`). It is skipped if an extract or clean step failed. Tests: `tests/test_warehouse.py`.
+`python run_pipeline.py` runs it automatically (`load_warehouse`), after the quality step and before the quality checks on the warehouse. It is skipped if an extract, clean or quality step failed. Tests: `tests/test_warehouse.py`.
 
 ## Dashboard
 

@@ -2,6 +2,12 @@
 
     python -m src.load.build_warehouse [--load-date YYYY-MM-DD]
 
+Reads data/staging/products_passed.parquet and usda_passed.parquet (written by the quality step).
+
+The database file is shared with the quality step (quarantine_products, quarantine_usda,
+quality_log). This module never deletes or recreates the file and never drops a table:
+it only creates its own tables if they do not exist, and replaces only ref_usda_food.
+
 Star schema
     fact_product_nutrition   GRAIN: one row per product x country x load date
     dim_product              SCD type 2 (history of product_name, brands, quantity)
@@ -270,12 +276,14 @@ def main() -> None:
                    help="YYYY-MM-DD (default: today)")
     args = p.parse_args()
 
-    files = {name: STAGING / f"{name}.parquet" for name in ["products_clean", "usda_clean"]}
-    for f in files.values():
-        if not f.exists():
-            raise SystemExit(f"{f} not found. Run the clean steps first (python run_pipeline.py).")
-    products = pd.read_parquet(files["products_clean"])
-    usda = pd.read_parquet(files["usda_clean"])
+    # The quality step writes these: rows that passed the data tests (quarantined rows are left out).
+    files = {name: STAGING / f"{name}.parquet" for name in ["products_passed", "usda_passed"]}
+    missing = [f.name for f in files.values() if not f.exists()]
+    if missing:
+        raise SystemExit(f"{', '.join(missing)} not found in {STAGING}. "
+                         "Run the quality step first: python -m src.quality.run_quality")
+    products = pd.read_parquet(files["products_passed"])
+    usda = pd.read_parquet(files["usda_passed"])
     log.info("read %d products and %d USDA rows from %s", len(products), len(usda), STAGING)
 
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)

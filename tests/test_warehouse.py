@@ -125,6 +125,16 @@ def test_rows_with_issue_are_excluded_and_counted(tmp_path):
     assert entry["products_rows_in"] == entry["products_rows_loaded"] + entry["products_rows_excluded_has_issue"]
 
 
+def test_reload_keeps_tables_owned_by_the_quality_step(tmp_path):
+    db = tmp_path / "w.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE quarantine_products (gtin14 VARCHAR, quarantine_reason VARCHAR)")
+        con.execute("INSERT INTO quarantine_products VALUES ('00000000000042', 'nutrient_range')")
+    build_warehouse(db, products(BASIC), usda(), DAY1)
+    build_warehouse(db, products(BASIC), usda(), DAY1)
+    assert query(db, "SELECT * FROM quarantine_products") == [("00000000000042", "nutrient_range")]
+
+
 def _snacks(country, n, start):
     return [product(f"{start + i:014d}", country=country, sugars=10.0 + i) for i in range(n)]
 
