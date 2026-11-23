@@ -1,20 +1,27 @@
-"""
+"""Transform step for Open Food Facts: one staging table per source, then the merge.
 
-What it does, in order:
- 1. Load the bulk export, the delta files and the API pulls; add a `source` column.
- 2. Turn placeholders ("unknown", "not-applicable", "", ...) into real missing values.
- 3. Keep the barcode as text (`code`) and add `gtin14`, the barcode left-padded
+    python -m src.transform.clean_off
+
+A. STAGING, once per source (export, delta, API) -> data/staging/stg_off_<source>.parquet
+ 1. Turn placeholders ("unknown", "not-applicable", "", ...) into real missing values.
+ 2. Keep the barcode as text (`code`) and add `gtin14`, the barcode left-padded
     to 14 digits (the standard GS1 form), so the same product matches across sources.
- 4. Country: see SPLIT_BOTH_COUNTRIES below.
- 5. Keep only the latest version per barcode and country (highest last_modified_t).
- 6. Convert nutrients to numbers and timestamps to dates.
- 7. Clean Nutri-Score (a-e) and NOVA group (1-4).
- 8. Flag impossible values in `quality_issues` (rows are kept; src/quality quarantines them).
- 9. Give each product exactly one of the 6 study categories, or "other".
-10. Stop if a barcode is duplicated in a country, or if fewer than 90% of the
-    raw barcodes reach staging.
+ 3. Cast nutrients to numbers and timestamps to dates; clean Nutri-Score (a-e) and NOVA (1-4).
+ 4. Remove duplicates inside the source (the same product in several delta files):
+    keep the latest version of each barcode (per set of country tags).
 
-Missing nutrients stay missing: nothing is filled in.
+B. MERGE -> data/staging/products_clean.parquet
+ 5. Stack the three staging tables. Country: see SPLIT_BOTH_COUNTRIES below.
+ 6. Keep only the latest version per barcode and country (business rule BR2).
+ 7. Flag impossible values in `quality_issues` (rows are kept; src/quality quarantines them).
+ 8. Join the products with the study-category table (business rule BR3), with row counts
+    before and after each join (src/transform/joins.py). Each product gets exactly one of
+    the 6 study categories, or "other".
+ 9. Stop if a barcode is duplicated in a country, if a join multiplies rows, or if fewer
+    than 90% of the raw barcodes reach staging.
+
+Missing nutrients stay missing: nothing is filled in. The row counts of every step and
+every join are written to data/staging/clean_report.json.
 """
 from __future__ import annotations
 
@@ -25,6 +32,7 @@ from pathlib import Path
 import pandas as pd
 
 from src import config
+from src.transform.joins import checked_join
 
 log = logging.getLogger("clean_off")
 
@@ -32,6 +40,10 @@ STAGING = config.ROOT / "data" / "staging"
 EXTRACTED = config.ROOT / "data" / "extracted"
 
 
+SOURCES = ["off_export", "off_delta", "off_api"]
+
+# Business rule BR3: a product tagged with several study categories gets the FIRST one in this
+# order (e.g. a milk drink tagged dairies and beverages counts as dairies).
 STUDY_CATEGORIES = ["snacks", "dairies", "cereals-and-potatoes", "beverages", "condiments", "spreads"]
 
 # Country rule for a product tagged with BOTH Lebanon and France:
@@ -165,36 +177,83 @@ def flag_issues(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def assign_category(df: pd.DataFrame) -> pd.DataFrame:
-    tags = df["categories_tags"].fillna("")
-    df["study_category"] = pd.Series(pd.NA, index=df.index, dtype="string")
-    matched = pd.Series(0, index=df.index)
-    for cat in STUDY_CATEGORIES:
-        hit = tags.str.contains(rf"(?:^|,)en:{cat}(?:,|$)", regex=True).fillna(False).astype(bool)
-        matched += hit
-        df.loc[hit & df["study_category"].isna(), "study_category"] = cat
-    df["n_study_categories"] = matched
-    df["study_category"] = df["study_category"].fillna("other")
-    return df
+def category_table() -> pd.DataFrame:
+    """Lookup table of the 6 study categories, with their Open Food Facts tag and priority (BR3)."""
+    return pd.DataFrame({
+        "off_category_tag": pd.array([f"en:{c}" for c in STUDY_CATEGORIES], dtype="string"),
+        "study_category": pd.array(STUDY_CATEGORIES, dtype="string"),
+        "category_priority": range(1, len(STUDY_CATEGORIES) + 1),
+    })
 
 
-def clean(raw: pd.DataFrame) -> pd.DataFrame:
-    """All cleaning steps on a raw DataFrame (also used by the tests)."""
-    df = raw.copy()
+def assign_category(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict]]:
+    """Give each product one study category through two checked joins:
+    1. its category tags x the category table (inner: tags that are not study categories drop out),
+    2. the products x the best match per product (left: every product is kept, unmatched -> "other").
+    """
+    df = df.reset_index(drop=True)
+    df["_row"] = df.index
+    tags = (df["categories_tags"].fillna("").str.split(",").explode().str.strip()
+            .rename("off_category_tag").astype("string"))
+    tags = tags[tags != ""].rename_axis("_row").reset_index().drop_duplicates()
+
+    hits, join_tags = checked_join(tags, category_table(), on="off_category_tag",
+                                   name="category tags x study-category table", how="inner")
+    best = (hits.sort_values(["_row", "category_priority"])
+                .drop_duplicates("_row")[["_row", "study_category"]])
+    best["n_study_categories"] = hits.groupby("_row")["study_category"].nunique().reindex(best["_row"]).values
+
+    df, join_products = checked_join(df, best, on="_row",
+                                     name="products x study category", how="left")
+    df["study_category"] = df["study_category"].fillna("other").astype("string")
+    df["n_study_categories"] = df["n_study_categories"].fillna(0).astype(int)
+    return df.drop(columns="_row"), [join_tags, join_products]
+
+
+# ---------------------------------------------------------------- staging and merge
+def stage_source(part: pd.DataFrame) -> pd.DataFrame:
+    """One staging table for one source: standardize, cast types, remove duplicates."""
+    df = part.copy()
     for col in TEXT_COLUMNS:
         df[col] = to_missing(df[col])
     df = df[df["code"].notna()]
     df = add_gtin14(df)
-    df = split_countries(df)
-    df["last_modified_t"] = pd.to_numeric(df["last_modified_t"], errors="coerce")
-    df = keep_latest(df)
     df = convert_types(df)
+    # The same product repeated in one source (e.g. in several daily delta files): keep its latest
+    # version. Versions with different country tags are all kept; the merge decides per country.
+    df = df.sort_values("last_modified_t", ascending=False, na_position="last", kind="stable")
+    return df.drop_duplicates(["gtin14", "countries_tags"], keep="first").reset_index(drop=True)
+
+
+def merge_sources(staged: dict[str, pd.DataFrame]) -> tuple[pd.DataFrame, list[dict], dict]:
+    """Stack the staging tables, apply the business rules and the category joins."""
+    steps = {}
+    df = pd.concat(list(staged.values()), ignore_index=True)
+    steps["stacked"] = len(df)
+    df = split_countries(df)
+    steps["after_country_rule"] = len(df)
+    df = keep_latest(df)
+    steps["after_latest_version"] = len(df)
     df = flag_issues(df)
-    df = assign_category(df)
+    df, joins = assign_category(df)
+    steps["after_category_join"] = len(df)
     df["name_has_arabic"] = df["product_name"].str.contains("[\u0600-\u06FF]", regex=True).fillna(False)
     df = df.sort_values(["country", "gtin14"]).reset_index(drop=True)
+    return df, joins, {k: int(v) for k, v in steps.items()}
+
+
+def clean_with_details(raw: pd.DataFrame):
+    """All cleaning steps. Returns (products, staging tables per source, join log, step counts)."""
+    staged = {src: stage_source(raw[raw["source"] == src])
+              for src in SOURCES if (raw["source"] == src).any()}
+    df, joins, steps = merge_sources(staged)
     check(raw, df)
-    return df
+    return df, staged, joins, steps
+
+
+def clean(raw: pd.DataFrame) -> pd.DataFrame:
+    """All cleaning steps on a raw DataFrame (also used by the tests)."""
+    return clean_with_details(raw)[0]
 
 
 def check(raw: pd.DataFrame, df: pd.DataFrame) -> None:
@@ -220,10 +279,14 @@ def check(raw: pd.DataFrame, df: pd.DataFrame) -> None:
 
 
 # ---------------------------------------------------------------- report and main
-def make_report(raw: pd.DataFrame, df: pd.DataFrame) -> dict:
+def make_report(raw: pd.DataFrame, df: pd.DataFrame, staged: dict | None = None,
+                joins: list | None = None, steps: dict | None = None) -> dict:
     report = {
         "rows_in": int(len(raw)),
         "rows_in_by_source": {k: int(v) for k, v in raw["source"].value_counts().items()},
+        "rows_staged_by_source": {k: int(len(v)) for k, v in (staged or {}).items()},
+        "rows_by_step": steps or {},
+        "joins": joins or [],
         "rows_out": int(len(df)),
         "sold_in_both_countries": int(df.loc[df["country"] == "lebanon", "sold_in_both"].sum()),
         "split_both_countries": SPLIT_BOTH_COUNTRIES,
@@ -247,12 +310,15 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     raw = load_sources()
     log.info("rows loaded: %d", len(raw))
-    df = clean(raw)
+    df, staged, joins, steps = clean_with_details(raw)
 
     STAGING.mkdir(parents=True, exist_ok=True)
+    for src, part in staged.items():                       # one staging table per source
+        part.to_parquet(STAGING / f"stg_{src}.parquet", index=False)
+        log.info("wrote stg_%s.parquet (%d rows)", src, len(part))
     out = STAGING / "products_clean.parquet"
     df.to_parquet(out, index=False)
-    report = make_report(raw, df)
+    report = make_report(raw, df, staged, joins, steps)
     (STAGING / "clean_report.json").write_text(json.dumps(report, indent=2, default=str))
 
     log.info("wrote %s (%d rows)", out, len(df))
