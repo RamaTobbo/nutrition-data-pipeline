@@ -239,3 +239,23 @@ def test_run_warehouse_stops_on_orphan(tmp_path):
         con.execute("INSERT INTO fact_product_nutrition VALUES (7, 1, 1, 1, 1)")
     with pytest.raises(QualityStop):
         run_warehouse(db)
+
+
+def test_rows_flagged_by_cleaning_are_quarantined():
+    df = products()
+    df["has_issue"] = False
+    df["quality_issues"] = ""
+    df.loc[0, ["has_issue", "quality_issues"]] = [True, "barcode_invalid"]
+    q = qc.check_products(df).quarantined
+    assert q["quarantine_reason"].tolist() == ["cleaning_flags"]
+    assert q["quality_issues"].tolist() == ["barcode_invalid"]   # the cleaning reason is kept
+
+
+def test_usda_row_with_only_an_invalid_barcode_is_kept():
+    df = usda()
+    df["has_issue"] = False
+    df["quality_issues"] = None
+    df.loc[0, ["has_issue", "quality_issues"]] = [True, "invalid barcode"]
+    df.loc[1, ["has_issue", "quality_issues"]] = [True, "invalid barcode; fat_100g > 100"]
+    rep = qc.check_usda(df)
+    assert rep.quarantined["fdc_id"].tolist() == [df.loc[1, "fdc_id"]]   # row 0 kept

@@ -33,7 +33,7 @@ MAPPING_PATH = Path("mapping/category_to_usda.csv")
 QUARANTINE_COLUMNS = [
     "gtin14", "code", "fdc_id", "country", "source", "product_name", "description",
     "brands", "brand_owner", "study_category", *qc.NUTRIENT_COLUMNS,
-    "quarantine_reason", "severity", "checked_at",
+    "quality_issues", "quarantine_reason", "severity", "checked_at",
 ]
 
 
