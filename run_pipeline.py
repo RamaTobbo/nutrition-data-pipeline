@@ -6,12 +6,13 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from src import config
 
 ROOT = Path(__file__).resolve().parent
+WAREHOUSE_DB = Path("data") / "warehouse" / "nutrition.duckdb"   # relative to ROOT
 log = logging.getLogger("pipeline")
 
 EXPORT_GZ = "en.openfoodfacts.org.products.csv.gz"
@@ -102,7 +103,9 @@ def run_step(name, module, extra_args=()):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Run the nutrition data pipeline (extract, clean, then load).")
+    started_at = datetime.now(timezone.utc)
+    ap = argparse.ArgumentParser(description="Run the nutrition data pipeline "
+                                             "(extract, clean, quality, load, quality on the warehouse).")
     ap.add_argument("--with-export", action="store_true",
                     help="download the 1.5 GB bulk export again (it runs automatically on a fresh clone)")
     ap.add_argument("--skip", nargs="*", default=[], choices=[s[0] for s in STEPS],
@@ -116,6 +119,28 @@ def main():
                         handlers=[logging.StreamHandler(), logging.FileHandler(log_file, encoding="utf-8")])
     log.info("pipeline started, log file: %s", log_file)
 
+    results = []
+    crashed = False
+    try:
+        run_steps(args, results)
+    except Exception:            # an error in the runner itself: still write the run log below
+        crashed = True
+        log.exception("the pipeline runner crashed")
+
+    log.info("---------------- SUMMARY ----------------")
+    for name, status, secs in results:
+        log.info("%-18s %-34s %5.0fs", name, status, secs)
+    failed = [n for n, s, _ in results if s == "FAILED"] + (["run_pipeline"] if crashed else [])
+
+    record_run(started_at, results, failed)       # never changes the exit code
+    if failed:
+        log.error("pipeline finished with failures: %s", ", ".join(failed))
+        sys.exit(1)
+    log.info("pipeline finished successfully")
+
+
+def run_steps(args, results):
+    """Run the phases in order. Appends (name, status, seconds) to results as it goes."""
     skip = set(args.skip)
     step_args = {}
     if "off_export" not in skip:
@@ -129,7 +154,6 @@ def main():
             elif plan == "refilter":
                 step_args["off_export"] = ["--run-date", run_date, "--no-download"]
 
-    results = []
     failed_phase = None          # first phase with a FAILED step
     for phase, steps in PHASES:
         for name, module in steps:
@@ -144,14 +168,21 @@ def main():
             failed_phase = phase
             log.error("a %s step failed: the later steps will not run", phase)
 
-    log.info("---------------- SUMMARY ----------------")
-    for name, status, secs in results:
-        log.info("%-18s %-34s %5.0fs", name, status, secs)
-    failed = [n for n, s, _ in results if s == "FAILED"]
-    if failed:
-        log.error("pipeline finished with failures: %s", ", ".join(failed))
-        sys.exit(1)
-    log.info("pipeline finished successfully")
+
+def record_run(started_at, results, failed):
+    """Write one row to run_log. A problem here is only a warning: it must not change the exit code."""
+    try:
+        from src.load.run_log import write_run_log
+        row = write_run_log(ROOT / WAREHOUSE_DB, {
+            "started_at": started_at,
+            "finished_at": datetime.now(timezone.utc),
+            "status": "failed" if failed else "success",
+            "failed_steps": failed,
+            "steps": {name: {"status": status, "seconds": round(secs, 1)} for name, status, secs in results},
+        })
+        log.info("run_log: %s", {k: v for k, v in row.items() if k != "steps"})
+    except Exception as e:
+        log.warning("could not write the run_log row: %s: %s", type(e).__name__, e)
 
 
 if __name__ == "__main__":
