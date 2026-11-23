@@ -1,15 +1,21 @@
-"""
+"""Transform step for USDA FoodData Central: staging table, then deduplication and the mapping join.
 
-What it does, in order:
+    python -m src.transform.clean_usda
+
+A. STAGING -> data/staging/stg_usda.parquet
  1. Load every USDA extract file and turn placeholders into missing values.
  2. Keep fdc_id and gtin_upc as text; add `gtin14` (barcode padded to 14 digits),
     the same key as in clean_off.py.
  3. Convert nutrients to numbers and sodium in mg to salt in g
-    (salt_100g = sodium_mg_100g / 1000 x 2.5), so values compare with Open Food Facts.
+    (salt_100g = sodium_mg_100g / 1000 x 2.5, business rule BR5), so values compare with
+    Open Food Facts.
+
+B. CLEAN -> data/staging/usda_clean.parquet
  4. A food found by several searches appears several times: keep one row per fdc_id.
     `search_category` is the category of the search that found it (priority order of clean_off.py).
- 5. `study_category` comes from USDA's own food category, through the documented table
-    mapping/category_to_usda.csv. Keyword searches bring in wrong foods ("cheese" finds cheese
+ 5. `study_category` comes from USDA's own food category, through a checked join with the
+    documented table mapping/category_to_usda.csv (business rule BR4; row counts before and
+    after are logged in usda_clean_report.json). Keyword searches bring in wrong foods ("cheese" finds cheese
     popcorn, "milk" finds milk chocolate), so the search word is NOT used for the comparison.
     Foods whose USDA category is not in the table get "other" and are not compared.
  6. Flag impossible values in `quality_issues` with the same rules as clean_off.py
@@ -26,6 +32,7 @@ import logging
 import pandas as pd
 
 from src import config
+from src.transform.joins import checked_join
 from src.transform.clean_off import (MIN_KEPT_SHARE, PLACEHOLDERS, STUDY_CATEGORIES,
                                      flag_issues)
 
@@ -64,10 +71,8 @@ def to_missing(s: pd.Series) -> pd.Series:
     return s.mask(s.str.lower().isin(PLACEHOLDERS))
 
 
-def clean(raw: pd.DataFrame, mapping: pd.DataFrame | None = None) -> pd.DataFrame:
-    """All cleaning steps on a raw USDA DataFrame (also used by the tests)."""
-    if mapping is None:
-        mapping = load_mapping()
+def stage(raw: pd.DataFrame) -> pd.DataFrame:
+    """The USDA staging table: standardize, cast types, convert sodium to salt."""
     df = raw.copy()
     for col in TEXT_COLUMNS:
         df[col] = to_missing(df[col])
@@ -86,6 +91,16 @@ def clean(raw: pd.DataFrame, mapping: pd.DataFrame | None = None) -> pd.DataFram
     df["salt_100g"] = df["sodium_100g"] * 2.5
     df["published_date"] = pd.to_datetime(df["published_date"], errors="coerce")
     df["modified_date"] = pd.to_datetime(df["modified_date"], errors="coerce")
+    return df.reset_index(drop=True)
+
+
+def clean_with_details(raw: pd.DataFrame, mapping: pd.DataFrame | None = None):
+    """All cleaning steps. Returns (clean foods, staging table, join log, step counts)."""
+    if mapping is None:
+        mapping = load_mapping()
+    stg = stage(raw)
+    df = stg.copy()
+    steps = {"staged": len(df)}
 
     # One row per food: the first study category in the priority order wins,
     # then the most recently modified record.
@@ -95,16 +110,29 @@ def clean(raw: pd.DataFrame, mapping: pd.DataFrame | None = None) -> pd.DataFram
     df = (df.sort_values(["_rank", "modified_date"], ascending=[True, False], na_position="last")
             .drop_duplicates("fdc_id", keep="first")
             .drop(columns="_rank"))
+    steps["after_dedup_fdc_id"] = len(df)
     df["search_category"] = df["category"].where(df["category"].isin(STUDY_CATEGORIES), "other")
-    usda_to_study = dict(zip(mapping["usda_category"].str.strip(), mapping["study_category"].str.strip()))
-    df["study_category"] = df["usda_category"].map(usda_to_study).fillna("other").astype("string")
+
+    lookup = pd.DataFrame({
+        "usda_category": mapping["usda_category"].astype("string").str.strip(),
+        "study_category": mapping["study_category"].astype("string").str.strip(),
+    }).dropna(subset=["usda_category"])
+    df, join = checked_join(df, lookup, on="usda_category",
+                            name="usda foods x mapping table", how="left")
+    df["study_category"] = df["study_category"].fillna("other").astype("string")
+    steps["after_mapping_join"] = len(df)
 
     df = flag_issues(df)
     df["source"] = "usda"
     df["country"] = "usa"
     df = df.drop(columns="category").sort_values(["study_category", "fdc_id"]).reset_index(drop=True)
     check(raw, df)
-    return df
+    return df, stg, [join], {k: int(v) for k, v in steps.items()}
+
+
+def clean(raw: pd.DataFrame, mapping: pd.DataFrame | None = None) -> pd.DataFrame:
+    """All cleaning steps on a raw USDA DataFrame (also used by the tests)."""
+    return clean_with_details(raw, mapping)[0]
 
 
 def check(raw: pd.DataFrame, df: pd.DataFrame) -> None:
@@ -123,9 +151,12 @@ def check(raw: pd.DataFrame, df: pd.DataFrame) -> None:
                 df["gtin_upc"].isna().sum(), df["has_issue"].sum())
 
 
-def make_report(raw: pd.DataFrame, df: pd.DataFrame) -> dict:
+def make_report(raw: pd.DataFrame, df: pd.DataFrame, joins: list | None = None,
+                steps: dict | None = None) -> dict:
     return {
         "rows_in": int(len(raw)),
+        "rows_by_step": steps or {},
+        "joins": joins or [],
         "foods_in": int(to_missing(raw["fdc_id"]).dropna().nunique()),
         "rows_out": int(len(df)),
         "found_by_several_searches": int((df["n_study_categories"] > 1).sum()),
@@ -144,12 +175,14 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     raw = load()
     log.info("rows loaded: %d", len(raw))
-    df = clean(raw)
+    df, stg, joins, steps = clean_with_details(raw)
 
     STAGING.mkdir(parents=True, exist_ok=True)
+    stg.to_parquet(STAGING / "stg_usda.parquet", index=False)   # the staging table for this source
+    log.info("wrote stg_usda.parquet (%d rows)", len(stg))
     out = STAGING / "usda_clean.parquet"
     df.to_parquet(out, index=False)
-    report = make_report(raw, df)
+    report = make_report(raw, df, joins, steps)
     (STAGING / "usda_clean_report.json").write_text(json.dumps(report, indent=2, default=str))
     log.info("wrote %s (%d rows)", out, len(df))
     print(json.dumps(report, indent=2, default=str))

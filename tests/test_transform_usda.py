@@ -93,3 +93,19 @@ def test_check_stops_on_duplicate_fdc_id():
     doubled = pd.concat([good, good], ignore_index=True)
     with pytest.raises(SystemExit):
         check(raw([{"fdc_id": "1"}]), doubled)
+
+
+def test_mapping_join_is_logged_with_row_counts():
+    df, stg, joins, steps = clean_usda.clean_with_details(raw([
+        {"fdc_id": "1", "gtin_upc": "032792120048", "usda_category": "Milk"},
+        {"fdc_id": "2", "gtin_upc": "032792120055", "usda_category": "Chocolate"},
+    ]), MAPPING)
+    assert len(stg) == 2
+    assert (joins[0]["rows_before"], joins[0]["rows_after"], joins[0]["matched"]) == (2, 2, 1)
+    assert steps["after_mapping_join"] == steps["after_dedup_fdc_id"] == 2
+
+
+def test_usda_category_twice_in_the_mapping_stops_the_join():
+    doubled = pd.concat([MAPPING, MAPPING.iloc[[0]].assign(study_category="beverages")])
+    with pytest.raises(SystemExit):
+        clean_usda.clean(raw([{"fdc_id": "1", "usda_category": "Milk"}]), doubled)

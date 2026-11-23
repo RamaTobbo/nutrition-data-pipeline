@@ -131,3 +131,46 @@ def test_arabic_name_detected():
     df = clean(raw([{"code": "5285004340139", "countries_tags": "en:lebanon", "last_modified_t": "1",
                      "product_name": "عبد الكريم"}]))
     assert df.loc[0, "name_has_arabic"]
+
+
+# ---------- one staging table per source, and joins with row counts ----------
+def test_one_staging_table_per_source():
+    _, staged, _, _ = clean_off.clean_with_details(raw([
+        {"code": "5281023000023", "countries_tags": "en:lebanon", "last_modified_t": "1"},
+        {"code": "5281023000030", "countries_tags": "en:lebanon", "last_modified_t": "1", "source": "off_delta"},
+        {"code": "5281023000047", "countries_tags": "en:lebanon", "last_modified_t": "1", "source": "off_api"},
+    ]))
+    assert sorted(staged) == ["off_api", "off_delta", "off_export"]
+    assert all(len(part) == 1 for part in staged.values())
+
+
+def test_duplicates_inside_one_source_keep_the_latest():
+    _, staged, _, _ = clean_off.clean_with_details(raw([
+        {"code": "5281023000023", "countries_tags": "en:lebanon", "last_modified_t": "100",
+         "sugars_100g": "5", "source": "off_delta"},
+        {"code": "5281023000023", "countries_tags": "en:lebanon", "last_modified_t": "200",
+         "sugars_100g": "7", "source": "off_delta"},
+    ]))
+    assert len(staged["off_delta"]) == 1
+    assert staged["off_delta"].loc[0, "sugars_100g"] == 7
+
+
+def test_category_joins_are_logged_and_do_not_multiply_rows():
+    df, _, joins, steps = clean_off.clean_with_details(raw([
+        {"code": "1111111111116", "countries_tags": "en:lebanon", "last_modified_t": "1",
+         "categories_tags": "en:beverages,en:dairies,en:dairies"},          # repeated tag
+        {"code": "3333333333333", "countries_tags": "en:lebanon", "last_modified_t": "1",
+         "categories_tags": "en:frozen-foods"},
+    ]))
+    products_join = next(j for j in joins if j["join"] == "products x study category")
+    assert (products_join["rows_before"], products_join["rows_after"]) == (2, 2)
+    assert (products_join["matched"], products_join["unmatched"]) == (1, 1)
+    assert steps["after_category_join"] == steps["after_latest_version"] == len(df) == 2
+
+
+def test_join_with_a_duplicated_key_stops():
+    from src.transform.joins import checked_join
+    left = pd.DataFrame({"k": ["a", "b"]})
+    right = pd.DataFrame({"k": ["a", "a"], "v": [1, 2]})
+    with pytest.raises(SystemExit):
+        checked_join(left, right, on="k", name="test")
