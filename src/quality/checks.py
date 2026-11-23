@@ -5,7 +5,8 @@ Every check has a severity:
   quarantine -> the failing rows go to a quarantine table, with the reason
   warn       -> the pipeline continues; the problem is printed and logged
 
-
+The functions here are pure (DataFrame in, CheckResult out), so they are easy
+to unit-test. run_quality.py reads the files, runs them and writes the results.
 """
 from __future__ import annotations
 
@@ -156,6 +157,17 @@ def allowed_values(df, column, allowed, name, severity, allow_missing=True):
     return _row_result(name, severity, desc, failed, detail)
 
 
+def cleaning_flags(df, column="has_issue"):
+    """QUARANTINE: every row the cleaning step flagged (has_issue = True) is set aside;
+    the cleaning reasons stay in the quality_issues column. A file without the column
+    passes (nothing was flagged)."""
+    desc = f"rows flagged by the cleaning step ({column} = True)"
+    if column not in df.columns:
+        return CheckResult("cleaning_flags", QUARANTINE, desc, 0, None, f"no {column} column")
+    flagged = df[column].astype("boolean").fillna(False).astype(bool)
+    return _row_result("cleaning_flags", QUARANTINE, desc, flagged)
+
+
 # ------------------------------------------------------------ dataset-level checks
 
 def min_products_per_group(df, value_column="sugars_100g", minimum=MIN_PRODUCTS,
@@ -236,6 +248,7 @@ def check_products(df, mapping_categories=STUDY_CATEGORIES):
     results = [
         unique_key(df, ["gtin14", "country"], "barcode_unique_per_country"),
         barcode_format(df, "code"),
+        cleaning_flags(df),
         name_present(df, "product_name"),
         nutrient_range(df),
         not_greater_than(df, "sugars_100g", "carbohydrates_100g", "sugars_le_carbohydrates"),
@@ -252,6 +265,7 @@ def check_usda(df, mapping_categories=STUDY_CATEGORIES):
     """All data tests for usda_clean.parquet (the US reference)."""
     results = [
         unique_key(df, ["fdc_id"], "fdc_id_unique"),
+        cleaning_flags(df),
         name_present(df, "description", "description_present"),
         nutrient_range(df),
         not_greater_than(df, "sugars_100g", "carbohydrates_100g", "sugars_le_carbohydrates"),
