@@ -121,11 +121,51 @@ The unit tests are in `tests/test_extract.py`. GitHub Actions also runs them on 
 
 ## Staging
 
-TODO
+Each source is cleaned on its own first (one staging table per source), then the Open Food Facts sources are merged:
+
+```
+python -m src.transform.clean_off    # export + delta + API -> stg_off_*.parquet -> products_clean.parquet
+python -m src.transform.clean_usda   # USDA -> stg_usda.parquet -> usda_clean.parquet
+```
+
+- **Staging tables** (`data/staging/stg_off_export`, `stg_off_delta`, `stg_off_api`, `stg_usda`): placeholders become missing, barcodes stay text with a 14-digit key (`gtin14`), types are cast, and duplicates inside a source are removed.
+- **Merge:** the 3 Open Food Facts tables are stacked, the latest version of each product is kept, and each product gets one of the 6 study categories through a join.
+- **Joins with row counts:** every join logs the rows before and after, and stops the pipeline if a join would multiply rows (`src/transform/joins.py`). The counts are in `data/staging/clean_report.json` and `usda_clean_report.json`.
+- **Impossible values** are flagged (`quality_issues`), not deleted; the quality step quarantines them.
+- **Quality step**, between cleaning and loading:
+  ```
+  python -m src.quality.run_quality              # staging -> *_passed.parquet + quarantine
+  python -m src.quality.run_quality --warehouse  # after the load: star-schema relationships
+  ```
+  Bad rows go to `quarantine_products` / `quarantine_usda` with their reason, and every check result goes to `quality_log`.
+
+All cleaning rules, the joins, the 8 business rules and the row counts are documented in [`docs/design.md`](docs/design.md).
 
 ## Tests
 
-TODO
+There are two kinds of tests.
+
+**Unit tests** (97, run on every push by `.github/workflows/ci.yml`) check the code on small hand-made tables, without network or real data:
+
+```
+python -m pytest tests -v
+```
+
+| File | What it tests | Tests |
+|---|---|---|
+| `test_extract.py` | extractors: formats, watermark, country/category filter, USDA nutrients | 18 |
+| `test_transform.py` | Open Food Facts cleaning, staging per source, category joins | 19 |
+| `test_transform_usda.py` | USDA cleaning, salt from sodium, mapping join | 11 |
+| `test_mapping.py` | the OFF-USDA category mapping table | 5 |
+| `test_quality.py` | the data tests, quarantine, stop rules | 25 |
+| `test_warehouse.py` | star schema, History (SCD Type 2), views | 9 |
+| `test_run_log.py` | the run-log table | 4 |
+| `test_pipeline.py` | the export plan in `run_pipeline.py` | 3 |
+| `test_dashboard_queries.py` | dashboard queries | 3 |
+
+**Data tests** (the quality step, `src/quality/checks.py`) check the real data on every run. Each has a severity: **stop** (the pipeline halts), **quarantine** (the row is set aside with its reason) or **warn** (logged only). They include barcode uniqueness and format, nutrient ranges, sugars ≤ carbohydrates, saturated fat ≤ fat, relationships (category, country, and every fact key in its dimension), one current version per product (History), at least 30 products per country and category, and row counts in = passed + quarantined. The full list is in [`docs/design.md`](docs/design.md).
+
+On Windows, if `pytest` is blocked, use `python -m pytest`.
 
 ## Warehouse
 
