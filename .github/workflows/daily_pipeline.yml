@@ -1,0 +1,62 @@
+name: daily-pipeline
+
+on:
+  schedule:
+    - cron: "30 7 * * *"   # every day at 07:30 UTC (OFF publishes its delta around 06:35 UTC)
+  workflow_dispatch:        # lets us start it by hand from the Actions tab
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      OFF_USER_AGENT: ${{ secrets.OFF_USER_AGENT }}
+      USDA_API_KEY: ${{ secrets.USDA_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # The runner is empty every day, so we keep the pipeline state between runs in a cache.
+      # The 1.5 GB export is not cached: its Parquet + manifest are enough for the export plan to "skip".
+      - name: Restore pipeline state
+        uses: actions/cache@v4
+        with:
+          path: |
+            data/state
+            data/raw/off
+            data/raw/off_delta
+            data/raw/off_api
+            data/raw/usda
+            data/extracted
+            data/staging
+            data/warehouse
+            !data/raw/off/**/*.csv.gz
+            !data/raw/off/**/*.part
+          key: pipeline-state-${{ github.run_id }}
+          restore-keys: pipeline-state-
+
+      - name: Run the whole pipeline
+        run: python run_pipeline.py
+
+      - name: Show the run log in the run summary
+        if: always()
+        run: python scripts/print_run_log.py >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pipeline-logs-and-manifests
+          path: |
+            logs/
+            data/raw/**/manifest.json
+            data/raw/off_delta/manifests
+          retention-days: 14

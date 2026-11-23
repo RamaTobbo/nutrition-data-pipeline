@@ -113,10 +113,11 @@ The unit tests are in `tests/test_extract.py`. GitHub Actions also runs them on 
 
 ### Scheduling
 
-- `.github/workflows/daily_delta.yml` runs the delta extractor every day at 07:30 UTC. You can also start it by hand from the Actions tab.
-- It needs a repository secret named `OFF_USER_AGENT`.
-- The watermark and previous files are kept between runs with a cache.
-- The results are uploaded as an artifact.
+- `.github/workflows/daily_pipeline.yml` runs the **whole pipeline** (`python run_pipeline.py`) every day at 07:30 UTC. You can also start it by hand from the Actions tab. If the pipeline fails, the workflow fails.
+- Each run writes one row to the `run_log` table in `data/warehouse/nutrition.duckdb`: start, end, trigger, status, failed steps, and row counts. The latest row is shown in the run summary.
+- The first run downloads the 1.5 GB export (about 10 minutes). Later runs reuse the extracted data from the cache, so the export step is skipped.
+- It needs two repository secrets: `OFF_USER_AGENT` and `USDA_API_KEY`.
+- The logs and manifest files are uploaded as an artifact (kept 14 days).
 
 ## Staging
 
