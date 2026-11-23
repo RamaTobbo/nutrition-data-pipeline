@@ -29,11 +29,29 @@ CLEAN_STEPS = [
     ("clean_off", "src.transform.clean_off"),   # -> data/staging/products_clean.parquet
     ("clean_usda", "src.transform.clean_usda"), # -> data/staging/usda_clean.parquet
 ]
-# Loading runs only if no earlier step (extract or clean) failed.
+# Data tests on staging: writes data/staging/*_passed.parquet and the quarantine tables. Exit 1 = STOP.
+QUALITY_STEPS = [
+    ("quality", "src.quality.run_quality"),
+]
+# Reads data/staging/*_passed.parquet.
 LOAD_STEPS = [
     ("load_warehouse", "src.load.build_warehouse"),  # -> data/warehouse/nutrition.duckdb
 ]
-STEPS = EXTRACT_STEPS + CLEAN_STEPS + LOAD_STEPS
+# Data tests on the star schema (relationships, one current product version).
+QUALITY_WAREHOUSE_STEPS = [
+    ("quality_warehouse", "src.quality.run_quality"),
+]
+# Phases run in this order. A phase runs only if no step of an EARLIER phase failed
+# (steps inside one phase do not depend on each other).
+PHASES = [
+    ("extract", EXTRACT_STEPS),
+    ("clean", CLEAN_STEPS),
+    ("quality", QUALITY_STEPS),
+    ("load", LOAD_STEPS),
+    ("quality_warehouse", QUALITY_WAREHOUSE_STEPS),
+]
+STEP_ARGS = {"quality_warehouse": ["--warehouse"]}
+STEPS = [step for _, steps in PHASES for step in steps]
 
 
 def export_plan(root):
@@ -112,43 +130,23 @@ def main():
                 step_args["off_export"] = ["--run-date", run_date, "--no-download"]
 
     results = []
-    for name, module in EXTRACT_STEPS:
-        if name in skip:
-            results.append((name, "SKIPPED", 0))
-            continue
-        code, secs = run_step(name, module, step_args.get(name, ()))
-        results.append((name, "OK" if code == 0 else "FAILED", secs))
-
-    extract_failed = any(s == "FAILED" for _, s, _ in results)
-    if extract_failed:
-        log.error("an extractor failed: the cleaning steps will not run")
-    for name, module in CLEAN_STEPS:
-        if extract_failed:
-            results.append((name, "SKIPPED (extract failed)", 0))
-            continue
-        if name in skip:
-            results.append((name, "SKIPPED", 0))
-            continue
-        code, secs = run_step(name, module, step_args.get(name, ()))
-        results.append((name, "OK" if code == 0 else "FAILED", secs))
-
-    earlier_failed = any(s == "FAILED" for _, s, _ in results)
-    if earlier_failed and not extract_failed:
-        log.error("a clean step failed: the warehouse will not be loaded")
-    for name, module in LOAD_STEPS:
-        if earlier_failed:
-            reason = "extract" if extract_failed else "clean"
-            results.append((name, f"SKIPPED ({reason} failed)", 0))
-            continue
-        if name in skip:
-            results.append((name, "SKIPPED", 0))
-            continue
-        code, secs = run_step(name, module, step_args.get(name, ()))
-        results.append((name, "OK" if code == 0 else "FAILED", secs))
+    failed_phase = None          # first phase with a FAILED step
+    for phase, steps in PHASES:
+        for name, module in steps:
+            if failed_phase:
+                results.append((name, f"SKIPPED ({failed_phase} failed)", 0))
+            elif name in skip:
+                results.append((name, "SKIPPED", 0))
+            else:
+                code, secs = run_step(name, module, step_args.get(name, STEP_ARGS.get(name, ())))
+                results.append((name, "OK" if code == 0 else "FAILED", secs))
+        if not failed_phase and any(n in dict(steps) and s == "FAILED" for n, s, _ in results):
+            failed_phase = phase
+            log.error("a %s step failed: the later steps will not run", phase)
 
     log.info("---------------- SUMMARY ----------------")
     for name, status, secs in results:
-        log.info("%-15s %-25s %5.0fs", name, status, secs)
+        log.info("%-18s %-34s %5.0fs", name, status, secs)
     failed = [n for n, s, _ in results if s == "FAILED"]
     if failed:
         log.error("pipeline finished with failures: %s", ", ".join(failed))
