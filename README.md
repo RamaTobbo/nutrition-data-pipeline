@@ -181,7 +181,7 @@ It is a **star schema**: one big table of measurements (the fact table) in the m
 - `load_log`: one row per run, with the row counts.
 - Views on the latest load date: `v_category_comparison` (average sugar and salt per country and category, and whether both countries have at least 30 values) and `v_nutriscore_distribution` (number of products per Nutri-Score grade).
 
-Only rows without a quality issue (`has_issue = False`) go into the star. The others are counted in `load_log`.
+The **quality step is the only gate**: the warehouse is loaded from `products_passed.parquet` and `usda_passed.parquet`, so quarantined rows never reach the warehouse. Rows that are flagged but passed on purpose are kept, for example USDA foods whose only issue is an invalid barcode (rule BR8). `ref_usda_food` keeps the `has_issue` column so you can see them.
 
 Loading the same date twice gives the same result: the rows of that date are deleted and inserted again, in one transaction.
 
