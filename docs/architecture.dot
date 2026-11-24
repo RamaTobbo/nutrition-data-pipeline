@@ -1,0 +1,49 @@
+digraph G {
+  rankdir=TB; splines=spline; nodesep=0.4; ranksep=0.5;
+  graph [fontname="Helvetica", fontsize=12, pad=0.3, bgcolor="white"];
+  node  [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11, color="#555555", fillcolor="#FFFFFF", margin="0.15,0.08"];
+  edge  [color="#555555", arrowsize=0.7];
+
+  subgraph cluster_src { rank=same; label="SOURCES"; style="rounded,filled"; fillcolor="#F2F2F2"; color="#BBBBBB";
+    s1 [label="Open Food Facts\nbulk export (file, 1.5 GB)\nfull snapshot"];
+    s2 [label="Open Food Facts\ndaily delta files (JSON.gz)\nincremental: watermark + 24 h overlap"];
+    s3 [label="Open Food Facts\nsearch API\nLebanon, 6 categories"];
+    s4 [label="USDA FoodData Central\nAPI (Branded foods)\nreference for the US market"];
+  }
+
+  subgraph cluster_raw { label="RAW  (data/raw, untouched)"; style="rounded,filled"; fillcolor="#FFF1D6"; color="#E69F00";
+    raw [label="original files / responses\n+ manifest per run\n(source, URL, time, records)"];
+    wm  [label="watermark\n(data/state)", shape=note, fillcolor="#FFFFFF"];
+  }
+
+  subgraph cluster_stg { label="STAGING  (data/staging)  - cleaning rules + 3 joins"; style="rounded,filled"; fillcolor="#E3F0FA"; color="#0072B2";
+    ex  [label="extracted Parquet\n(one file per run)"];
+    stg [label="stg_off_export\nstg_off_delta\nstg_off_api\nstg_usda\n(one table per source)"];
+    cln [label="products_clean\nusda_clean"];
+  }
+
+  subgraph cluster_q { label="QUALITY GATE  (22 tests: stop / quarantine / warn)"; style="rounded,filled"; fillcolor="#FDE8E4"; color="#D55E00";
+    qt  [label="data tests\nrelationships, ranges,\nuniqueness, row counts"];
+    ok  [label="*_passed.parquet", fillcolor="#E6F4EA"];
+    qr  [label="quarantine tables\n(row + reason)", fillcolor="#FBE3DF"];
+  }
+
+  subgraph cluster_wh { label="WAREHOUSE  (DuckDB, star schema)"; style="rounded,filled"; fillcolor="#E6F4EA"; color="#009E73";
+    wh  [label="fact_product_nutrition (idempotent load)\n+ dim_product (SCD Type 2)\n+ dim_country, dim_category,\n dim_nutriscore, dim_date"];
+    lg  [label="load_log\nrun_log\nquality_log", shape=note];
+  }
+
+  dash [label="Dash dashboard\n3 charts, 2 callbacks", fillcolor="#F2E9F8", color="#7B3FA0"];
+
+  s1 -> raw; s2 -> raw; s3 -> raw; s4 -> raw;
+  s2 -> wm [style=dashed, constraint=false];
+  raw -> ex -> stg -> cln -> qt;
+  qt -> ok; qt -> qr;
+  ok -> wh;
+  wh -> dash;
+  wh -> lg [style=dashed];
+
+  orch [label="run_pipeline.py  (9 steps, --demo)   |   GitHub Actions: CI on push + daily run 07:30 UTC", shape=box, style="filled", fillcolor="#EEEEEE", color="#999999", fontsize=11];
+  {rank=sink; orch}
+  dash -> orch [style=invis];
+}

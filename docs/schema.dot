@@ -1,0 +1,68 @@
+digraph S {
+  rankdir=TB; nodesep=0.5; ranksep=0.9; splines=spline;
+  graph [fontname="Helvetica", pad=0.3, bgcolor="white", labelloc=t, fontsize=14,
+         label="Star schema (DuckDB)   |   Grain of the fact table: one row per product x country x load date"];
+  node  [shape=plain, fontname="Helvetica", fontsize=11];
+  edge  [color="#555555", arrowsize=0.7, fontname="Helvetica", fontsize=9];
+
+  fact [label=<
+  <TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3" COLOR="#555555">
+   <TR><TD BGCOLOR="#009E73" COLSPAN="2"><FONT COLOR="white"><B>fact_product_nutrition</B></FONT></TD></TR>
+   <TR><TD ALIGN="LEFT"><B>PK/FK</B> date_key</TD><TD ALIGN="LEFT">INTEGER</TD></TR>
+   <TR><TD ALIGN="LEFT"><B>PK/FK</B> product_key</TD><TD ALIGN="LEFT">BIGINT</TD></TR>
+   <TR><TD ALIGN="LEFT"><B>PK/FK</B> country_key</TD><TD ALIGN="LEFT">INTEGER</TD></TR>
+   <TR><TD ALIGN="LEFT"><B>FK</B> category_key</TD><TD ALIGN="LEFT">INTEGER</TD></TR>
+   <TR><TD ALIGN="LEFT"><B>FK</B> nutriscore_key</TD><TD ALIGN="LEFT">INTEGER</TD></TR>
+   <TR><TD ALIGN="LEFT">gtin14, source</TD><TD ALIGN="LEFT">VARCHAR</TD></TR>
+   <TR><TD ALIGN="LEFT">nova_group</TD><TD ALIGN="LEFT">INTEGER</TD></TR>
+   <TR><TD ALIGN="LEFT">energy_kcal_100g, fat_100g,<BR ALIGN="LEFT"/>saturated_fat_100g, carbohydrates_100g,<BR ALIGN="LEFT"/>sugars_100g, fiber_100g, proteins_100g,<BR ALIGN="LEFT"/>salt_100g, sodium_100g</TD><TD ALIGN="LEFT" VALIGN="TOP">DOUBLE</TD></TR>
+   <TR><TD ALIGN="LEFT">last_modified_at</TD><TD ALIGN="LEFT">TIMESTAMP</TD></TR>
+  </TABLE>>];
+
+  country [label=<
+  <TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3" COLOR="#555555">
+   <TR><TD BGCOLOR="#0072B2" COLSPAN="2"><FONT COLOR="white"><B>dim_country</B></FONT></TD></TR>
+   <TR><TD ALIGN="LEFT"><B>PK</B> country_key</TD><TD ALIGN="LEFT">INTEGER</TD></TR>
+   <TR><TD ALIGN="LEFT">country</TD><TD ALIGN="LEFT">VARCHAR</TD></TR>
+  </TABLE>>];
+
+  category [label=<
+  <TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3" COLOR="#555555">
+   <TR><TD BGCOLOR="#0072B2" COLSPAN="2"><FONT COLOR="white"><B>dim_category</B></FONT></TD></TR>
+   <TR><TD ALIGN="LEFT"><B>PK</B> category_key</TD><TD ALIGN="LEFT">INTEGER</TD></TR>
+   <TR><TD ALIGN="LEFT">study_category</TD><TD ALIGN="LEFT">VARCHAR</TD></TR>
+  </TABLE>>];
+
+  nutri [label=<
+  <TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3" COLOR="#555555">
+   <TR><TD BGCOLOR="#0072B2" COLSPAN="2"><FONT COLOR="white"><B>dim_nutriscore</B></FONT></TD></TR>
+   <TR><TD ALIGN="LEFT"><B>PK</B> nutriscore_key</TD><TD ALIGN="LEFT">INTEGER</TD></TR>
+   <TR><TD ALIGN="LEFT">grade</TD><TD ALIGN="LEFT">VARCHAR</TD></TR>
+   <TR><TD ALIGN="LEFT">sort_order</TD><TD ALIGN="LEFT">INTEGER</TD></TR>
+  </TABLE>>];
+
+  product [label=<
+  <TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3" COLOR="#555555">
+   <TR><TD BGCOLOR="#E69F00" COLSPAN="2"><B>dim_product  (SCD Type 2)</B></TD></TR>
+   <TR><TD ALIGN="LEFT"><B>PK</B> product_key</TD><TD ALIGN="LEFT">BIGINT</TD></TR>
+   <TR><TD ALIGN="LEFT">gtin14 (business key)</TD><TD ALIGN="LEFT">VARCHAR</TD></TR>
+   <TR><TD ALIGN="LEFT">product_name, brands, quantity</TD><TD ALIGN="LEFT">VARCHAR</TD></TR>
+   <TR><TD ALIGN="LEFT">row_hash (change detection)</TD><TD ALIGN="LEFT">VARCHAR</TD></TR>
+   <TR><TD ALIGN="LEFT">valid_from, valid_to</TD><TD ALIGN="LEFT">DATE</TD></TR>
+   <TR><TD ALIGN="LEFT">is_current</TD><TD ALIGN="LEFT">BOOLEAN</TD></TR>
+  </TABLE>>];
+
+  date [label=<
+  <TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3" COLOR="#555555">
+   <TR><TD BGCOLOR="#0072B2" COLSPAN="2"><FONT COLOR="white"><B>dim_date</B></FONT></TD></TR>
+   <TR><TD ALIGN="LEFT"><B>PK</B> date_key</TD><TD ALIGN="LEFT">INTEGER</TD></TR>
+   <TR><TD ALIGN="LEFT">date</TD><TD ALIGN="LEFT">DATE</TD></TR>
+   <TR><TD ALIGN="LEFT">year, month, day</TD><TD ALIGN="LEFT">INTEGER</TD></TR>
+   <TR><TD ALIGN="LEFT">month_name, day_of_week</TD><TD ALIGN="LEFT">VARCHAR</TD></TR>
+  </TABLE>>];
+
+  {rank=same; country; category; nutri}
+  {rank=same; product; date}
+  fact -> country; fact -> category; fact -> nutri;
+  fact -> product; fact -> date;
+}
