@@ -4,6 +4,7 @@
 
 record needs: started_at, finished_at (UTC datetimes), status ('success' / 'failed'),
 failed_steps (list of names), steps ({name: {"status": ..., "seconds": ...}}).
+steps may also hold "_mode": "demo" or "full" (run_pipeline.py notes the mode there).
 Optional: trigger (default: env GITHUB_EVENT_NAME, else 'manual') and any of the row counts.
 
 Row counts that are not in record are read from the tables the other steps write, but only
@@ -59,7 +60,7 @@ def current_trigger() -> str:
 
 def collect_counts(con, steps: dict) -> dict:
     """Row counts of this run, read from the warehouse. NULL (None) when not available."""
-    ok = {name for name, s in steps.items() if s.get("status") == "OK"}
+    ok = {name for name, s in steps.items() if isinstance(s, dict) and s.get("status") == "OK"}
     counts = dict.fromkeys(COUNT_COLUMNS)
 
     if "quality" in ok:

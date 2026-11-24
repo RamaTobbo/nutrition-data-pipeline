@@ -44,6 +44,10 @@ USDA_API_KEY=your_key_here
 python run_pipeline.py
 ```
 
+- `python run_pipeline.py` is the **full run**: the daily scheduled run.
+- `python run_pipeline.py --demo` is for the **live demo** (about 2 minutes): it reuses the export on disk, reads 1 day of delta files and 1 page of snacks from each API, then cleans, checks and loads as normal.
+- The demo only adds small extra files (`*-demo`); it never overwrites what the full run produced.
+
 The pipeline runs in this order:
 
 1. **extract**: off_export, off_delta, off_api, usda
