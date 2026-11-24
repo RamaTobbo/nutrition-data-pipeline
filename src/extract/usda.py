@@ -111,6 +111,8 @@ def main():
     ap.add_argument("--run-date", default=date.today().isoformat())
     ap.add_argument("--pages", type=int, default=2, help="pages of 200 foods per search term")
     ap.add_argument("--pause", type=float, default=1.0, help="seconds between API calls")
+    ap.add_argument("--categories", nargs="+", choices=list(CATEGORY_QUERIES), default=list(CATEGORY_QUERIES),
+                    help="only these categories (default: all 6)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -120,7 +122,8 @@ def main():
     session = requests.Session()
 
     rows, files = [], []
-    for category, queries in CATEGORY_QUERIES.items():
+    for category in args.categories:
+        queries = CATEGORY_QUERIES[category]
         for q in queries:
             for page in range(1, args.pages + 1):
                 path = run_dir / f"{category}__{q.replace(' ', '-')}__p{page}.json"
@@ -141,7 +144,7 @@ def main():
     per_cat = df.groupby("category")["sugars_100g"].agg(rows="size", with_sugars="count")
     log.info("rows per category:\n%s", per_cat)
     manifest = {"source": "usda_fdc_search", "url": URL, "run_at": datetime.now(timezone.utc).isoformat(),
-                "run_date": args.run_date, "data_type": "Branded", "pages": args.pages,
+                "run_date": args.run_date, "data_type": "Branded", "pages": args.pages, "categories": args.categories,
                 "rows": len(df), "parquet": out.name, "files": files}
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     log.info("done: %d rows from %d responses -> %s", len(df), len(files), out.name)

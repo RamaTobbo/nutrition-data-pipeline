@@ -6,7 +6,7 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from src import config
@@ -52,6 +52,10 @@ PHASES = [
     ("quality_warehouse", QUALITY_WAREHOUSE_STEPS),
 ]
 STEP_ARGS = {"quality_warehouse": ["--warehouse"]}
+
+# --demo: a short live run (about 2 minutes). The extractors write small EXTRA files; the full
+# run's files are never overwritten (API outputs get their own run date, "<today>-demo").
+DEMO_CATEGORY = "snacks"
 STEPS = [step for _, steps in PHASES for step in steps]
 
 
@@ -102,21 +106,67 @@ def run_step(name, module, extra_args=()):
     return code, secs
 
 
-def main():
-    started_at = datetime.now(timezone.utc)
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Run the nutrition data pipeline "
                                              "(extract, clean, quality, load, quality on the warehouse).")
     ap.add_argument("--with-export", action="store_true",
                     help="download the 1.5 GB bulk export again (it runs automatically on a fresh clone)")
     ap.add_argument("--skip", nargs="*", default=[], choices=[s[0] for s in STEPS],
                     help="steps to skip")
-    args = ap.parse_args()
+    ap.add_argument("--demo", action="store_true",
+                    help="live demo (~2 min): reuse the export on disk, 1 day of delta files, "
+                         f"1 page of the '{DEMO_CATEGORY}' category from each API; later steps run as normal")
+    args = ap.parse_args(argv)
+    if args.demo and args.with_export:
+        ap.error("--demo cannot be combined with --with-export")
+    return args
+
+
+def export_parquet_exists(root) -> bool:
+    return any((Path(root) / "data" / "raw" / "off").glob(f"*/{EXPORT_PARQUET}"))
+
+
+def plan_steps(args, root, today=None):
+    """Decide the extra command-line arguments and the skipped steps. No side effects.
+
+    Returns (step_args, skip, error). error is a message when the run cannot start.
+    """
+    skip = set(args.skip)
+    step_args = {name: list(a) for name, a in STEP_ARGS.items()}
+    if args.demo:
+        run_date = f"{today or date.today().isoformat()}-demo"
+        api = ["--run-date", run_date, "--pages", "1", "--categories", DEMO_CATEGORY]
+        step_args.update({"off_delta": ["--days", "1"], "off_api": api, "usda": list(api)})
+        skip.add("off_export")
+        if not export_parquet_exists(root):
+            return step_args, skip, ("demo: no export parquet in data/raw/off/*/ "
+                                     f"({EXPORT_PARQUET}). Run the full pipeline once first: python run_pipeline.py")
+        return step_args, skip, None
+
+    if "off_export" not in skip:
+        if args.with_export:
+            log.info("export plan: download (forced by --with-export)")
+        else:
+            plan, run_date, reason = export_plan(root)
+            log.info("export plan: %s (%s)", plan, reason)
+            if plan == "skip":
+                skip.add("off_export")
+            elif plan == "refilter":
+                step_args["off_export"] = ["--run-date", run_date, "--no-download"]
+    return step_args, skip, None
+
+
+def main():
+    started_at = datetime.now(timezone.utc)
+    args = parse_args()
 
     log_dir = ROOT / "logs"
     log_dir.mkdir(exist_ok=True)
     log_file = log_dir / f"pipeline_{datetime.now():%Y%m%d_%H%M%S}.log"
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.StreamHandler(), logging.FileHandler(log_file, encoding="utf-8")])
+    if args.demo:
+        log.info("==================== DEMO MODE ====================")
     log.info("pipeline started, log file: %s", log_file)
 
     results = []
@@ -127,12 +177,12 @@ def main():
         crashed = True
         log.exception("the pipeline runner crashed")
 
-    log.info("---------------- SUMMARY ----------------")
+    log.info("---------------- SUMMARY%s ----------------", " (DEMO MODE)" if args.demo else "")
     for name, status, secs in results:
         log.info("%-18s %-34s %5.0fs", name, status, secs)
     failed = [n for n, s, _ in results if s == "FAILED"] + (["run_pipeline"] if crashed else [])
 
-    record_run(started_at, results, failed)       # never changes the exit code
+    record_run(started_at, results, failed, mode="demo" if args.demo else "full")   # never changes the exit code
     if failed:
         log.error("pipeline finished with failures: %s", ", ".join(failed))
         sys.exit(1)
@@ -141,35 +191,32 @@ def main():
 
 def run_steps(args, results):
     """Run the phases in order. Appends (name, status, seconds) to results as it goes."""
-    skip = set(args.skip)
-    step_args = {}
-    if "off_export" not in skip:
-        if args.with_export:
-            log.info("export plan: download (forced by --with-export)")
-        else:
-            plan, run_date, reason = export_plan(ROOT)
-            log.info("export plan: %s (%s)", plan, reason)
-            if plan == "skip":
-                skip.add("off_export")
-            elif plan == "refilter":
-                step_args["off_export"] = ["--run-date", run_date, "--no-download"]
-
+    step_args, skip, error = plan_steps(args, ROOT)
     failed_phase = None          # first phase with a FAILED step
+    if error:
+        log.error(error)
+        results.append(("off_export", "FAILED", 0))
+        failed_phase = "extract"
+    elif args.demo:
+        log.info("demo: using existing export parquet")
+
     for phase, steps in PHASES:
         for name, module in steps:
+            if any(n == name for n, _, _ in results):
+                continue
             if failed_phase:
                 results.append((name, f"SKIPPED ({failed_phase} failed)", 0))
             elif name in skip:
-                results.append((name, "SKIPPED", 0))
+                results.append((name, "SKIPPED (demo)" if args.demo and name == "off_export" else "SKIPPED", 0))
             else:
-                code, secs = run_step(name, module, step_args.get(name, STEP_ARGS.get(name, ())))
+                code, secs = run_step(name, module, step_args.get(name, ()))
                 results.append((name, "OK" if code == 0 else "FAILED", secs))
         if not failed_phase and any(n in dict(steps) and s == "FAILED" for n, s, _ in results):
             failed_phase = phase
             log.error("a %s step failed: the later steps will not run", phase)
 
 
-def record_run(started_at, results, failed):
+def record_run(started_at, results, failed, mode="full"):
     """Write one row to run_log. A problem here is only a warning: it must not change the exit code."""
     try:
         from src.load.run_log import write_run_log
@@ -178,7 +225,9 @@ def record_run(started_at, results, failed):
             "finished_at": datetime.now(timezone.utc),
             "status": "failed" if failed else "success",
             "failed_steps": failed,
-            "steps": {name: {"status": status, "seconds": round(secs, 1)} for name, status, secs in results},
+            # run_log has no mode column: the mode is noted in the steps JSON
+            "steps": {"_mode": mode,
+                      **{name: {"status": status, "seconds": round(secs, 1)} for name, status, secs in results}},
         })
         log.info("run_log: %s", {k: v for k, v in row.items() if k != "steps"})
     except Exception as e:
