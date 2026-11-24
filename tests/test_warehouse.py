@@ -125,6 +125,29 @@ def test_rows_with_issue_are_excluded_and_counted(tmp_path):
     assert entry["products_rows_in"] == entry["products_rows_loaded"] + entry["products_rows_excluded_has_issue"]
 
 
+FLAGGED = BASIC + [product("00000000000009", has_issue=True)]
+
+
+def test_exclude_flagged_false_loads_flagged_rows(tmp_path):
+    db = tmp_path / "w.duckdb"
+    entry = build_warehouse(db, products(FLAGGED), usda(n=3, n_issue=1), DAY1, exclude_flagged=False)
+    assert query(db, "SELECT count(*) FROM fact_product_nutrition WHERE gtin14 = '00000000000009'") == [(1,)]
+    assert query(db, """SELECT products_rows_in, products_rows_loaded, products_rows_excluded_has_issue,
+                               usda_rows_in, usda_rows_loaded, usda_rows_excluded_has_issue FROM load_log""") \
+        == [(5, 5, 0, 3, 3, 0)]
+    assert entry["products_rows_excluded_has_issue"] == 0 and entry["usda_rows_excluded_has_issue"] == 0
+    # ref_usda_food keeps the has_issue column, so flagged-but-passed foods stay visible
+    assert query(db, "SELECT count(*) FROM ref_usda_food WHERE has_issue") == [(1,)]
+
+
+def test_exclude_flagged_default_still_excludes(tmp_path):
+    db = tmp_path / "w.duckdb"
+    entry = build_warehouse(db, products(FLAGGED), usda(n=3, n_issue=1), DAY1)
+    assert query(db, "SELECT count(*) FROM fact_product_nutrition WHERE gtin14 = '00000000000009'") == [(0,)]
+    assert (entry["products_rows_excluded_has_issue"], entry["usda_rows_excluded_has_issue"]) == (1, 1)
+    assert query(db, "SELECT count(*) FROM ref_usda_food WHERE has_issue") == [(0,)]
+
+
 def test_reload_keeps_tables_owned_by_the_quality_step(tmp_path):
     db = tmp_path / "w.duckdb"
     with duckdb.connect(str(db)) as con:

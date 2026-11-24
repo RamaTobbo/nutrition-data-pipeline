@@ -17,7 +17,10 @@ Also
     load_log                 one row per run, with row counts
     v_category_comparison, v_nutriscore_distribution   views on the latest load date
 
-Only rows with has_issue = False go into the star; flagged rows are counted in load_log.
+The quality step is the only gate: main() loads products_passed / usda_passed as they are
+(exclude_flagged=False), so rows flagged but passed on purpose (e.g. USDA foods whose only
+issue is an invalid barcode, rule BR8) are kept. build_warehouse(exclude_flagged=True), the
+default, also drops rows with has_issue = True and counts them in load_log.
 The whole load runs in one transaction. The fact rows of the load date are deleted and
 inserted again, and dim_product is not changed by a same-day re-run, so running twice
 gives the same result.
@@ -78,7 +81,10 @@ CREATE TABLE IF NOT EXISTS load_log (
     load_id BIGINT PRIMARY KEY DEFAULT nextval('seq_load_id'), load_date DATE NOT NULL,
     loaded_at TIMESTAMP NOT NULL, products_rows_in BIGINT, products_rows_loaded BIGINT,
     products_rows_excluded_has_issue BIGINT, product_versions_inserted BIGINT,
-    product_versions_closed BIGINT, usda_rows_in BIGINT, usda_rows_loaded BIGINT);
+    product_versions_closed BIGINT, usda_rows_in BIGINT, usda_rows_loaded BIGINT,
+    usda_rows_excluded_has_issue BIGINT);
+-- older databases were created without this column
+ALTER TABLE load_log ADD COLUMN IF NOT EXISTS usda_rows_excluded_has_issue BIGINT;
 """
 
 VIEWS = f"""
@@ -133,7 +139,7 @@ def prepare_products(df: pd.DataFrame) -> pd.DataFrame:
         df[c] = df[c].astype("string")
     ts = pd.to_datetime(df["last_modified_at"], utc=True, errors="coerce")
     df["last_modified_at"] = ts.dt.tz_convert(None)                     # stored as UTC
-    df["has_issue"] = df["has_issue"].astype("boolean").fillna(True).astype(bool)   # unknown -> excluded
+    df["has_issue"] = df["has_issue"].astype("boolean").fillna(True).astype(bool)   # unknown -> flagged
 
     country = df["country"].astype("string").str.strip().str.lower()
     unknown = sorted(set(country.dropna()) - set(COUNTRIES))
@@ -168,19 +174,27 @@ def _count(con, sql, params=None) -> int:
     return _run(con, sql, params)[0][0]
 
 
-def build_warehouse(db_path, products_df: pd.DataFrame, usda_df: pd.DataFrame, load_date: date) -> dict:
-    """Load one day into the warehouse. Returns the load_log row as a dict."""
+def build_warehouse(db_path, products_df: pd.DataFrame, usda_df: pd.DataFrame, load_date: date,
+                    exclude_flagged: bool = True) -> dict:
+    """Load one day into the warehouse. Returns the load_log row as a dict.
+
+    exclude_flagged=True leaves out rows with has_issue = True (counted as excluded in load_log).
+    exclude_flagged=False loads them too (excluded = 0): use it when the input already went
+    through the quality step.
+    """
     load_date = pd.Timestamp(load_date).date()
     date_key = int(load_date.strftime("%Y%m%d"))
     products = prepare_products(products_df)
     usda = prepare_usda(usda_df)
 
     rows_in = len(products)
-    excluded = int(products["has_issue"].sum())
-    good = products[~products["has_issue"]].drop(columns="has_issue")
+    drop = products["has_issue"] if exclude_flagged else pd.Series(False, index=products.index)
+    excluded = int(drop.sum())
+    good = products[~drop].drop(columns="has_issue")
     if good.duplicated(["gtin14", "country"]).any():
         raise ValueError("the same gtin14 appears twice for one country: staging should keep one row")
-    log.info("products: %d rows in, %d excluded (has_issue), %d to load", rows_in, excluded, len(good))
+    log.info("products: %d rows in, %d excluded (has_issue), %d to load%s", rows_in, excluded, len(good),
+             "" if exclude_flagged else " (exclude_flagged=False: the quality step is the gate)")
 
     con = duckdb.connect(str(db_path))
     try:
@@ -247,15 +261,19 @@ def build_warehouse(db_path, products_df: pd.DataFrame, usda_df: pd.DataFrame, l
 
         # ---- USDA reference table ----
         con.register("usda_rows", usda)
-        _run(con, """CREATE OR REPLACE TABLE ref_usda_food AS
-            SELECT * EXCLUDE (has_issue) FROM usda_rows WHERE NOT has_issue""")
+        where = "WHERE NOT has_issue" if exclude_flagged else ""
+        _run(con, f"CREATE OR REPLACE TABLE ref_usda_food AS SELECT * FROM usda_rows {where}")
         usda_loaded = _count(con, "SELECT count(*) FROM ref_usda_food")
-        log.info("ref_usda_food: %d of %d rows", usda_loaded, len(usda))
+        usda_excluded = int(usda["has_issue"].sum()) if exclude_flagged else 0
+        if len(usda) != usda_loaded + usda_excluded:
+            raise AssertionError(f"usda: {len(usda)} rows in != {usda_loaded} loaded + {usda_excluded} excluded")
+        log.info("ref_usda_food: %d of %d rows (%d excluded)", usda_loaded, len(usda), usda_excluded)
 
         _run(con, VIEWS)
         entry = {"load_date": load_date, "products_rows_in": rows_in, "products_rows_loaded": loaded,
                  "products_rows_excluded_has_issue": excluded, "product_versions_inserted": inserted,
-                 "product_versions_closed": closed, "usda_rows_in": len(usda), "usda_rows_loaded": usda_loaded}
+                 "product_versions_closed": closed, "usda_rows_in": len(usda), "usda_rows_loaded": usda_loaded,
+                 "usda_rows_excluded_has_issue": usda_excluded}
         loaded_at = datetime.now(timezone.utc).replace(tzinfo=None)      # UTC
         _run(con, f"""INSERT INTO load_log ({", ".join(entry)}, loaded_at)
                         VALUES ({", ".join("?" * (len(entry) + 1))})""", [*entry.values(), loaded_at])
@@ -287,7 +305,8 @@ def main() -> None:
     log.info("read %d products and %d USDA rows from %s", len(products), len(usda), STAGING)
 
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    build_warehouse(DB_PATH, products, usda, args.load_date)
+    # The passed files are the quality step's output: load them as they are (the quality step is the gate).
+    build_warehouse(DB_PATH, products, usda, args.load_date, exclude_flagged=False)
     log.info("warehouse: %s", DB_PATH)
 
 
