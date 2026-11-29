@@ -1,7 +1,10 @@
 import json
 
 import pytest
+from types import SimpleNamespace  # noqa: E402
 
+import run_pipeline  # noqa: E402
+from run_pipeline import SOFT_FAILED, run_steps  # noqa: E402
 from run_pipeline import EXPORT_GZ, EXPORT_PARQUET, export_plan
 from src import config
 
@@ -70,3 +73,26 @@ def test_normal_run_has_no_demo_arguments(tmp_path):
     step_args, skip, _ = plan_steps(parse_args([]), tmp_path)
     assert "off_api" not in step_args and "usda" not in step_args and "off_delta" not in step_args
     assert "off_export" not in skip                       # nothing on disk -> download
+def _run_with_failures(monkeypatch, failing):
+    """Run all phases with a fake run_step; the steps in `failing` exit with code 1."""
+    monkeypatch.setattr(run_pipeline, "run_step",
+                        lambda name, module, extra_args=(): (int(name in failing), 0.0))
+    args = SimpleNamespace(skip=["off_export"], demo=False, with_export=False)
+    results = []
+    run_steps(args, results)
+    return {name: status for name, status, _ in results}
+
+
+def test_off_api_failure_does_not_stop_the_pipeline(monkeypatch):
+    status = _run_with_failures(monkeypatch, {"off_api"})
+    assert status["off_api"] == SOFT_FAILED
+    assert status["clean_off"] == "OK"
+    assert status["load_warehouse"] == "OK"
+    assert "FAILED" not in status.values()
+
+
+def test_usda_failure_still_stops_the_pipeline(monkeypatch):
+    status = _run_with_failures(monkeypatch, {"usda"})
+    assert status["usda"] == "FAILED"
+    assert status["clean_off"].startswith("SKIPPED")
+    assert status["load_warehouse"].startswith("SKIPPED")

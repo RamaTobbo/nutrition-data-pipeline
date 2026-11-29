@@ -52,7 +52,10 @@ PHASES = [
     ("quality_warehouse", QUALITY_WAREHOUSE_STEPS),
 ]
 STEP_ARGS = {"quality_warehouse": ["--warehouse"]}
-
+# Extract steps whose failure does NOT stop the pipeline: cleaning reuses the data already on disk.
+# off_api adds ~429 of 377k rows, and the Open Food Facts API is often down (HTTP 503).
+SOFT_STEPS = {"off_api"}
+SOFT_FAILED = "WARN (failed, previous data kept)"
 # --demo: a short live run (about 2 minutes). The extractors write small EXTRA files; the full
 # run's files are never overwritten (API outputs get their own run date, "<today>-demo").
 DEMO_CATEGORY = "snacks"
@@ -209,8 +212,16 @@ def run_steps(args, results):
             elif name in skip:
                 results.append((name, "SKIPPED (demo)" if args.demo and name == "off_export" else "SKIPPED", 0))
             else:
-                code, secs = run_step(name, module, step_args.get(name, ()))
-                results.append((name, "OK" if code == 0 else "FAILED", secs))
+              code, secs = run_step(name, module, step_args.get(name, ()))
+              if code == 0:
+                    status = "OK"
+              elif name in SOFT_STEPS:
+                    status = SOFT_FAILED
+                    log.warning("%s failed, but it is a soft step: the pipeline continues "
+                                "with the data already on disk", name)
+              else:
+                status = "FAILED"
+              results.append((name, status, secs))
         if not failed_phase and any(n in dict(steps) and s == "FAILED" for n, s, _ in results):
             failed_phase = phase
             log.error("a %s step failed: the later steps will not run", phase)
