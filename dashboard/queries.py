@@ -5,12 +5,14 @@ Two kinds of functions:
   * everything else: pure calculations, DataFrame in -> DataFrame out (easy to test).
 
 The database is opened read-only, so the dashboard can never change the warehouse.
-Sources: the views v_category_comparison and v_nutriscore_distribution, plus (for medians and
-confidence intervals, which need individual values) fact_product_nutrition on the latest load
-date, ref_usda_food, and the log tables load_log, run_log, quality_log, quarantine_products.
+Every section shows the same load date: latest_date_key() is read once per warehouse version
+(load_all) and passed to every fetch. Sources: fact_product_nutrition and its dimensions on that
+load date (same SQL as the views v_category_comparison and v_nutriscore_distribution),
+ref_usda_food, and the log tables load_log, run_log, quality_log, quarantine_products.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from functools import lru_cache
@@ -62,31 +64,84 @@ def _table_exists(con, name: str) -> bool:
                             [name]).fetchone()[0])
 
 
+def latest_date_key(con) -> int | None:
+    """The load date every section of the page shows: the latest date_key in the fact table.
+
+    This is the ONLY place the dashboard decides which load to show. Every fetch below takes the
+    date_key as a parameter, and load_all() reads it once and passes the same value to all of them,
+    so no two sections can show different loads."""
+    return con.execute("SELECT max(date_key) FROM fact_product_nutrition").fetchone()[0]
+
+
+def _file_stamp(path: Path):
+    return (path.stat().st_mtime_ns, path.stat().st_size) if path.exists() else None
+
+
 def _stamp(db_path, tags_path=STAGING_PRODUCTS_PATH) -> tuple:
-    """Changes whenever the warehouse (or the staging file) is rewritten: used as a cache key."""
-    st = Path(db_path).stat()
-    tags = Path(tags_path)
-    tag_stamp = (tags.stat().st_mtime_ns, tags.stat().st_size) if tags.exists() else None
-    return str(db_path), st.st_mtime_ns, st.st_size, str(tags_path), tag_stamp
+    """Changes whenever the warehouse (or the staging file) is rewritten: used as a cache key.
+
+    The DuckDB write-ahead log (<db>.wal) is part of the key: a load whose changes are still in the
+    .wal (not yet checkpointed into the main file) must not leave an older cached result in place."""
+    db = Path(db_path)
+    return (str(db_path), *_file_stamp(db), _file_stamp(db.with_name(db.name + ".wal")),
+            str(tags_path), _file_stamp(Path(tags_path)))
 
 
 # =====================================================================================
-# Fetch (SQL)
+# Fetch (SQL). Each takes the load date to show; None means latest_date_key(con).
 # =====================================================================================
-LATEST_VALUES_SQL = """
+VALUES_SQL = """
 SELECT c.country, k.study_category, f.sugars_100g, f.salt_100g
 FROM fact_product_nutrition f
 JOIN dim_country c  ON c.country_key = f.country_key
 JOIN dim_category k ON k.category_key = f.category_key
-WHERE f.date_key = (SELECT max(date_key) FROM fact_product_nutrition)
+WHERE f.date_key = ?
   AND k.study_category <> 'other'
 """
 
+# Same result as the warehouse view v_category_comparison, but for a given date_key
+# (the view always picks its own max(date_key)).
+COMPARISON_SQL = f"""
+WITH per_group AS (
+    SELECT c.country, k.study_category,
+           count(*)             AS n_products,
+           count(f.sugars_100g) AS n_with_sugars,
+           count(f.salt_100g)   AS n_with_salt,
+           avg(f.sugars_100g)   AS avg_sugars_100g,
+           avg(f.salt_100g)     AS avg_salt_100g
+    FROM fact_product_nutrition f
+    JOIN dim_country c  ON c.country_key = f.country_key
+    JOIN dim_category k ON k.category_key = f.category_key
+    WHERE f.date_key = ?
+    GROUP BY c.country, k.study_category)
+SELECT *,
+       count(*) OVER w = 2 AND min(n_with_sugars) OVER w >= {MIN_COMPARABLE} AS comparable_sugar,
+       count(*) OVER w = 2 AND min(n_with_salt)   OVER w >= {MIN_COMPARABLE} AS comparable_salt
+FROM per_group
+WINDOW w AS (PARTITION BY study_category)
+"""
 
-def fetch_values(con) -> pd.DataFrame:
-    """One row per product on the latest load date (study categories only):
+# Same result as the warehouse view v_nutriscore_distribution, for a given date_key.
+NUTRISCORE_SQL = """
+SELECT c.country, k.study_category, n.grade, count(*) AS n_products
+FROM fact_product_nutrition f
+JOIN dim_country c    ON c.country_key = f.country_key
+JOIN dim_category k   ON k.category_key = f.category_key
+JOIN dim_nutriscore n ON n.nutriscore_key = f.nutriscore_key
+WHERE f.date_key = ?
+GROUP BY c.country, k.study_category, n.grade, n.sort_order
+ORDER BY c.country, k.study_category, n.sort_order
+"""
+
+
+def _date(con, date_key):
+    return latest_date_key(con) if date_key is None else date_key
+
+
+def fetch_values(con, date_key=None) -> pd.DataFrame:
+    """One row per product on the load date (study categories only):
     country, study_category, sugars_100g, salt_100g."""
-    return con.execute(LATEST_VALUES_SQL).df()
+    return con.execute(VALUES_SQL, [_date(con, date_key)]).df()
 
 
 def fetch_usda_values(con) -> pd.DataFrame:
@@ -94,12 +149,12 @@ def fetch_usda_values(con) -> pd.DataFrame:
     return con.execute("SELECT study_category, sugars_100g, salt_100g FROM ref_usda_food").df()
 
 
-def fetch_comparison(con) -> pd.DataFrame:
-    return con.execute("SELECT * FROM v_category_comparison").df()
+def fetch_comparison(con, date_key=None) -> pd.DataFrame:
+    return con.execute(COMPARISON_SQL, [_date(con, date_key)]).df()
 
 
-def fetch_nutriscore(con) -> pd.DataFrame:
-    return con.execute("SELECT country, study_category, grade, n_products FROM v_nutriscore_distribution").df()
+def fetch_nutriscore(con, date_key=None) -> pd.DataFrame:
+    return con.execute(NUTRISCORE_SQL, [_date(con, date_key)]).df()
 
 
 def fetch_category_tags(con, path=STAGING_PRODUCTS_PATH) -> pd.DataFrame | None:
@@ -321,12 +376,19 @@ def donut_shares(coverage: dict) -> pd.DataFrame:
 
 @lru_cache(maxsize=4)
 def _cached(stamp: tuple) -> dict:
-    """All the data the page needs, read once per version of the warehouse file (~0.5 s)."""
-    with connect(stamp[0]) as con:
-        return {"values": fetch_values(con), "usda": fetch_usda_values(con),
-                "comparison": fetch_comparison(con), "nutriscore": fetch_nutriscore(con),
-                "kpis": compute_kpis(con, fetch_category_tags(con, stamp[3])), "history": fetch_history(con),
-                "quarantine_rules": fetch_quarantine_rules(con)}
+    """All the data the page needs, read once per version of the warehouse file (~0.5 s).
+
+    The load date is read ONCE (latest_date_key) and passed to every fetch, so all sections of the
+    page show the same load. The cache key is the file stamp: a new load changes it, so an older
+    result is never served after a new load."""
+    db_path, tags_path = stamp[0], stamp[4]
+    with connect(db_path) as con:
+        date_key = latest_date_key(con)
+        return {"date_key": date_key,
+                "values": fetch_values(con, date_key), "usda": fetch_usda_values(con),
+                "comparison": fetch_comparison(con, date_key), "nutriscore": fetch_nutriscore(con, date_key),
+                "kpis": compute_kpis(con, fetch_category_tags(con, tags_path), date_key),
+                "history": fetch_history(con), "quarantine_rules": fetch_quarantine_rules(con)}
 
 
 def load_all(db_path=WAREHOUSE_PATH, tags_path=STAGING_PRODUCTS_PATH) -> dict:
@@ -335,13 +397,43 @@ def load_all(db_path=WAREHOUSE_PATH, tags_path=STAGING_PRODUCTS_PATH) -> dict:
 
 @lru_cache(maxsize=8)
 def _glance_cached(stamp: tuple, statistic: str) -> dict:
-    values = _cached(stamp)["values"]
-    return {m: pct_difference(values, m, statistic) for m in METRICS}
+    data = _cached(stamp)          # the same cached data (and load date) as every other section
+    return {**{m: pct_difference(data["values"], m, statistic) for m in METRICS}, "date_key": data["date_key"]}
 
 
 def glance(statistic: str, db_path=WAREHOUSE_PATH, tags_path=STAGING_PRODUCTS_PATH) -> dict:
-    """{'sugar': pct_difference(...), 'salt': ...} for the 'At a glance' chart (cached per statistic)."""
+    """{'sugar': pct_difference(...), 'salt': ..., 'date_key': ...} for the 'At a glance' chart
+    (cached per statistic, on the same data as load_all())."""
     return _glance_cached(_stamp(db_path, tags_path), statistic)
+
+
+def _version(stamp: tuple, data: dict) -> str:
+    """'<date_key>-<short hash of the file stamp>', e.g. '20261202-3f9c1a2b7d10' (no file paths)."""
+    digest = hashlib.sha1(repr(stamp).encode()).hexdigest()[:12]
+    return f"{data['date_key']}-{digest}"
+
+
+def data_version(db_path=WAREHOUSE_PATH, tags_path=STAGING_PRODUCTS_PATH) -> str:
+    """A short text that changes whenever the data behind the page changes: the load date shown
+    plus the file stamp. The page keeps the version it was built with and reloads itself when this
+    changes, so sections built before and after a new load are never shown together."""
+    stamp = _stamp(db_path, tags_path)
+    return _version(stamp, _cached(stamp))
+
+
+def load_with_version(db_path=WAREHOUSE_PATH, tags_path=STAGING_PRODUCTS_PATH) -> tuple[str, dict]:
+    """(data_version, load_all data) from ONE look at the files, so the two always match."""
+    stamp = _stamp(db_path, tags_path)
+    data = _cached(stamp)
+    return _version(stamp, data), data
+
+
+def glance_with_version(statistic: str, db_path=WAREHOUSE_PATH,
+                        tags_path=STAGING_PRODUCTS_PATH) -> tuple[str, dict, dict]:
+    """(data_version, load_all data, glance data) from ONE look at the files."""
+    stamp = _stamp(db_path, tags_path)
+    data = _cached(stamp)
+    return _version(stamp, data), data, _glance_cached(stamp, statistic)
 
 
 # =====================================================================================
@@ -676,8 +768,8 @@ def counts_takeaway(stats: pd.DataFrame, metric: str, order: list[str]) -> str:
 # =====================================================================================
 # KPIs (SQL on base tables, so they work on any connection, including in-memory tests)
 # =====================================================================================
-def compute_kpis(con, tags: pd.DataFrame | None = None) -> dict:
-    """Numbers for the KPI row, all from the warehouse.
+def compute_kpis(con, tags: pd.DataFrame | None = None, date_key=None) -> dict:
+    """Numbers for the KPI row, all from the warehouse, for one load date (None = latest_date_key).
 
     products:          products per country on the latest load date (fact table)
     lebanon_total / lebanon_other / lebanon_no_score and their pct_*: Lebanese products on the
@@ -690,14 +782,15 @@ def compute_kpis(con, tags: pd.DataFrame | None = None) -> dict:
     last_updated / last_updated_source: latest successful run_log.finished_at, else the latest
                        load_log.loaded_at (both UTC)
     """
+    date_key = _date(con, date_key)
     rows = con.execute("""
         SELECT c.country, k.study_category, n.grade, count(*) AS n
         FROM fact_product_nutrition f
         JOIN dim_country c    ON c.country_key = f.country_key
         JOIN dim_category k   ON k.category_key = f.category_key
         JOIN dim_nutriscore n ON n.nutriscore_key = f.nutriscore_key
-        WHERE f.date_key = (SELECT max(date_key) FROM fact_product_nutrition)
-        GROUP BY ALL""").df()
+        WHERE f.date_key = ?
+        GROUP BY ALL""", [date_key]).df()
     products = rows.groupby("country")["n"].sum().reindex(COUNTRIES).fillna(0).astype(int).to_dict()
     lb = rows[rows["country"] == "Lebanon"]
     lb_total = int(lb["n"].sum())
@@ -715,7 +808,7 @@ def compute_kpis(con, tags: pd.DataFrame | None = None) -> dict:
         FROM fact_product_nutrition f
         JOIN dim_country c  ON c.country_key = f.country_key
         JOIN dim_category k ON k.category_key = f.category_key
-        WHERE f.date_key = (SELECT max(date_key) FROM fact_product_nutrition) AND c.country = 'Lebanon'""").df()
+        WHERE f.date_key = ? AND c.country = 'Lebanon'""", [date_key]).df()
     out["coverage"] = category_coverage(lebanese, tags)
 
     for name in ("products", "usda"):
@@ -752,7 +845,8 @@ def compute_kpis(con, tags: pd.DataFrame | None = None) -> dict:
 # Older helpers (kept: same results as before, used by the tests and the not-compared note)
 # =====================================================================================
 def _comparison(db_path) -> pd.DataFrame:
-    return _query("SELECT * FROM v_category_comparison", db_path=db_path)
+    with connect(db_path) as con:
+        return fetch_comparison(con)
 
 
 def category_comparison(metric: str, db_path=WAREHOUSE_PATH) -> pd.DataFrame:
@@ -793,8 +887,9 @@ def not_compared(metric: str, db_path=WAREHOUSE_PATH) -> pd.DataFrame:
 def nutriscore_distribution(category: str, db_path=WAREHOUSE_PATH) -> pd.DataFrame:
     """Nutri-Score grades in one category: country, grade, n_products, pct (adds up to 100 per country,
     'unknown' included)."""
-    df = _query("SELECT country, grade, n_products FROM v_nutriscore_distribution WHERE study_category = ?",
-                [category], db_path=db_path)
+    with connect(db_path) as con:
+        df = fetch_nutriscore(con)
+    df = df[df["study_category"] == category][["country", "grade", "n_products"]]
     return nutriscore_shares(df, include_unknown=True).drop(columns="n_total")
 
 

@@ -16,7 +16,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import plotly.io as pio
 from plotly.subplots import make_subplots
-from dash import Dash, Input, Output, dcc, html
+from dash import Dash, Input, Output, State, dcc, html
+from dash.exceptions import PreventUpdate
 
 from dashboard import queries as q
 from dashboard import theme as t
@@ -542,7 +543,18 @@ def missing_page():
     return html.Div([sidebar(), html.Main([html.Div([html.H2("Lebanon vs France: packaged foods"),
                                                      html.P("Warehouse not found. Run: python run_pipeline.py",
                                                             className="error")], className="card")],
-                                          className="main")], className="shell")
+                                          className="main"), *version_watch(None)], className="shell")
+
+
+VERSION_POLL_MS = 10_000      # how often the page checks for a new load (only a file stat when nothing changed)
+
+
+def version_watch(version):
+    """The data version the page was built with, and a timer that checks for a newer one.
+    When the warehouse changes (a new load), the page reloads itself, so every section is rebuilt
+    from the same load: sections built before and after a load are never shown together."""
+    return [dcc.Store(id="page-version", data=version), dcc.Store(id="new-version"),
+            dcc.Store(id="reload-sink"), dcc.Interval(id="version-poll", interval=VERSION_POLL_MS)]
 
 
 def history_section(hist: dict, rules=None):
@@ -609,11 +621,12 @@ def serve_layout():
     """Built on every page load, so the page notices when the warehouse appears or is rebuilt."""
     if not q.warehouse_exists():
         return missing_page()
-    data = q.load_all()
+    version, data = q.load_with_version()
     k, hist = data["kpis"], data["history"]
     order = q.category_order(data["comparison"])
     shares = q.donut_shares(k["coverage"])
     return html.Div(className="shell", children=[
+        *version_watch(version),
         sidebar(),
         html.Main(className="main", children=[
             topbar(k),
@@ -714,12 +727,38 @@ app = Dash(__name__, title="Lebanon vs France: packaged foods", suppress_callbac
 app.layout = serve_layout
 
 
+def _data_for(page_version):
+    """load_all() data, but only if it is still the load the page was built with. Otherwise a new
+    load arrived since the page was built: don't mix it in, the page reloads within seconds."""
+    version, data = q.load_with_version()
+    if version != page_version:
+        raise PreventUpdate
+    return data
+
+
+@app.callback(Output("new-version", "data"), Input("version-poll", "n_intervals"),
+              State("page-version", "data"), prevent_initial_call=True)
+def check_version(_, page_version):               # every VERSION_POLL_MS: has a new load arrived?
+    try:
+        current = q.data_version() if q.warehouse_exists() else None
+    except Exception:                             # e.g. the pipeline is writing right now: try again later
+        raise PreventUpdate
+    if current is None or current == page_version:
+        raise PreventUpdate
+    return current
+
+
+app.clientside_callback(                          # a newer version: reload, so every section is rebuilt
+    "function(v) { if (v) { window.location.reload(); } return null; }",
+    Output("reload-sink", "data"), Input("new-version", "data"), prevent_initial_call=True)
+
+
 @app.callback(Output("comparison", "figure"), Output("not-compared", "children"),
               Output("takeaway-comparison", "children"), Output("counts", "figure"),
               Output("takeaway-counts", "children"),
-              Input("metric", "value"), Input("statistic", "value"))
-def update_comparison(metric, statistic):          # callback 1: sections 1 and 3
-    data = q.load_all()
+              Input("metric", "value"), Input("statistic", "value"), State("page-version", "data"))
+def update_comparison(metric, statistic, page_version):          # callback 1: sections 1 and 3
+    data = _data_for(page_version)
     order = q.category_order(data["comparison"])
     stats = q.apply_min_rule(q.summarise(data["values"], metric))
     usda = q.usda_reference(data["usda"], metric)
@@ -731,27 +770,28 @@ def update_comparison(metric, statistic):          # callback 1: sections 1 and 
 
 
 @app.callback(Output("glance-chart", "figure"), Output("takeaway-glance", "children"),
-              Input("statistic", "value"))
-def update_glance(statistic):                     # callback: "At a glance" follows the Median/Mean control
-    data = q.load_all()
+              Input("statistic", "value"), State("page-version", "data"))
+def update_glance(statistic, page_version):       # callback: "At a glance" follows the Median/Mean control
+    version, data, g = q.glance_with_version(statistic)
+    if version != page_version:
+        raise PreventUpdate                       # a new load arrived: the page is about to reload
     order = q.category_order(data["comparison"])
-    g = q.glance(statistic)
     return glance_figure(g, statistic, order), callout(q.glance_takeaway(g["sugar"], g["salt"], statistic))
 
 
 @app.callback(Output("nutriscore", "figure"), Output("takeaway-nutriscore", "children"),
-              Input("category", "value"), Input("include-unknown", "value"))
-def update_nutriscore(category, include):          # callback 2: section 2
-    dist = q.load_all()["nutriscore"]
+              Input("category", "value"), Input("include-unknown", "value"), State("page-version", "data"))
+def update_nutriscore(category, include, page_version):          # callback 2: section 2
+    dist = _data_for(page_version)["nutriscore"]
     dist = dist[dist["study_category"] == category]
     return nutriscore_figure(dist, category, bool(include)), callout(q.nutriscore_takeaway(dist, category))
 
 
 @app.callback(Output("history-products", "figure"), Output("history-quarantine", "figure"),
               Output("history-summary", "children"), Output("history-note", "children"),
-              Input("hide-test-runs", "value"))
-def update_history(hide):                         # callback 3: section 4
-    data = q.load_all()
+              Input("hide-test-runs", "value"), State("page-version", "data"))
+def update_history(hide, page_version):           # callback 3: section 4
+    data = _data_for(page_version)
     hist = data["history"]
     view = q.visible_history(hist, hide_tests=bool(hide))
     note = "History grows with each daily run." if len(view["loads"]) < 3 else ""
