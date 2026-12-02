@@ -149,7 +149,7 @@ All cleaning rules, the joins, the 8 business rules and the row counts are docum
 
 There are two kinds of tests.
 
-**Unit tests** (97, run on every push by `.github/workflows/ci.yml`) check the code on small hand-made tables, without network or real data:
+**Unit tests** (162, run on every push by `.github/workflows/ci.yml`) check the code on small hand-made tables, without network or real data:
 
 ```
 python -m pytest tests -v
@@ -162,10 +162,10 @@ python -m pytest tests -v
 | `test_transform_usda.py` | USDA cleaning, salt from sodium, mapping join | 11 |
 | `test_mapping.py` | the OFF-USDA category mapping table | 5 |
 | `test_quality.py` | the data tests, quarantine, stop rules | 25 |
-| `test_warehouse.py` | star schema, History (SCD Type 2), views | 9 |
+| `test_warehouse.py` | star schema, History (SCD Type 2), views | 11 |
 | `test_run_log.py` | the run-log table | 4 |
-| `test_pipeline.py` | the export plan in `run_pipeline.py` | 3 |
-| `test_dashboard_queries.py` | dashboard queries | 3 |
+| `test_pipeline.py` | the export plan, demo mode and the `off_api` soft step in `run_pipeline.py` | 9 |
+| `test_dashboard_queries.py` | dashboard numbers: median/mean, confidence intervals, KPIs, coverage, history, one load date for every section | 60 |
 
 **Data tests** (the quality step, `src/quality/checks.py`) check the real data on every run. Each has a severity: **stop** (the pipeline halts), **quarantine** (the row is set aside with its reason) or **warn** (logged only). They include barcode uniqueness and format, nutrient ranges, sugars ≤ carbohydrates, saturated fat ≤ fat, relationships (category, country, and every fact key in its dimension), one current version per product (History), at least 30 products per country and category, and row counts in = passed + quarantined. The full list is in [`docs/design.md`](docs/design.md).
 
