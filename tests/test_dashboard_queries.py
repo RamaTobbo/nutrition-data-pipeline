@@ -721,3 +721,89 @@ def test_sidebar_has_at_a_glance_second_and_the_quarantine_rules():
     from dashboard import app
     hrefs = [a.href for a in app.sidebar().children[1].children]
     assert hrefs[:2] == ["#overview", "#glance"] and "#quarantine-rules" in hrefs
+
+
+# ---------------------------------------------------------------------------------------------
+# One load date for every section (bug: "At a glance" showed 44 Lebanese beverages from the
+# 29 Nov load while section 1 showed 80 from the 2 Dec load)
+# ---------------------------------------------------------------------------------------------
+def _load(path, n_lebanon_beverages, load_date):
+    rows = (_rows("france", "beverages", 40, 1000)
+            + [product(f"{2000 + i:014d}", country="lebanon", category="beverages",
+                       sugars=1.0 if i < 44 else 20.0) for i in range(n_lebanon_beverages)])
+    build_warehouse(path, pd.DataFrame(rows), usda(), load_date)
+
+
+def _lebanese_beverages(df, n_col="n"):
+    return int(df[(df["study_category"] == "beverages") & (df["country"] == "Lebanon")][n_col].iloc[0])
+
+
+def test_glance_and_section_1_use_the_same_load_date_and_n(tmp_path):
+    db, tags = tmp_path / "two_loads.duckdb", tmp_path / "no_tags.parquet"
+    _load(db, 44, date(2026, 11, 29))
+    _load(db, 80, date(2026, 12, 2))
+
+    data = q.load_all(db, tags)
+    section_1 = q.summarise(data["values"], "sugar")                      # what section 1 draws
+    for statistic in q.STATISTICS:
+        g = q.glance(statistic, db, tags)                                 # what "At a glance" draws
+        assert g["date_key"] == data["date_key"] == 20261202
+        glance_n = int(g["sugar"].set_index("study_category").loc["beverages", "n_lb"])
+        assert glance_n == _lebanese_beverages(section_1) == 80
+    # the other sections read the same load too
+    assert _lebanese_beverages(data["comparison"], "n_with_sugars") == 80
+    assert data["kpis"]["products"]["Lebanon"] == 80
+    nutri = data["nutriscore"]
+    assert nutri[(nutri["country"] == "Lebanon") & (nutri["study_category"] == "beverages")]["n_products"].sum() == 80
+
+
+def test_a_new_load_is_never_hidden_by_the_cache(tmp_path):
+    db, tags = tmp_path / "w.duckdb", tmp_path / "no_tags.parquet"
+    _load(db, 44, date(2026, 11, 29))
+    before = q.data_version(db, tags)
+    assert q.load_all(db, tags)["date_key"] == q.glance("median", db, tags)["date_key"] == 20261129
+    assert int(q.glance("median", db, tags)["sugar"].set_index("study_category").loc["beverages", "n_lb"]) == 44
+
+    _load(db, 80, date(2026, 12, 2))                                      # a new load while the app runs
+    assert q.data_version(db, tags) != before
+    g = q.glance("median", db, tags)
+    assert q.load_all(db, tags)["date_key"] == g["date_key"] == 20261202
+    assert int(g["sugar"].set_index("study_category").loc["beverages", "n_lb"]) == 80
+
+
+def test_load_with_version_matches_data_version(tmp_path):
+    db, tags = tmp_path / "w.duckdb", tmp_path / "no_tags.parquet"
+    _load(db, 44, date(2026, 11, 29))
+    version, data = q.load_with_version(db, tags)
+    assert version == q.data_version(db, tags) and version.startswith("20261129-")
+    assert str(tmp_path) not in version                       # no file paths in the page
+    g_version, g_data, g = q.glance_with_version("median", db, tags)
+    assert g_version == version and g_data is data and g["date_key"] == data["date_key"]
+
+
+def test_fetches_match_the_warehouse_views(db):
+    with duckdb.connect(str(db), read_only=True) as con:
+        keys = ["country", "study_category"]
+        mine = q.fetch_comparison(con).sort_values(keys).reset_index(drop=True)
+        view = con.execute("SELECT * FROM v_category_comparison").df().sort_values(keys).reset_index(drop=True)
+        pd.testing.assert_frame_equal(mine, view, check_dtype=False)
+        keys = ["country", "study_category", "grade"]
+        mine = q.fetch_nutriscore(con).sort_values(keys).reset_index(drop=True)
+        view = (con.execute("SELECT country, study_category, grade, n_products FROM v_nutriscore_distribution")
+                .df().sort_values(keys).reset_index(drop=True))
+        pd.testing.assert_frame_equal(mine, view, check_dtype=False)
+
+
+def test_callbacks_never_mix_a_new_load_into_an_older_page(monkeypatch):
+    from dash.exceptions import PreventUpdate
+
+    from dashboard import app
+    monkeypatch.setattr(q, "load_with_version", lambda: ("20261202|new", {"date_key": 20261202}))
+    assert app._data_for("20261202|new")["date_key"] == 20261202
+    with pytest.raises(PreventUpdate):
+        app._data_for("20261129|old")                    # page built on the older load: no update
+    monkeypatch.setattr(q, "warehouse_exists", lambda: True)
+    monkeypatch.setattr(q, "data_version", lambda: "20261202|new")
+    assert app.check_version(1, "20261129|old") == "20261202|new"   # -> the page reloads
+    with pytest.raises(PreventUpdate):
+        app.check_version(1, "20261202|new")             # same version: nothing to do
